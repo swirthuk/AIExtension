@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Классический тест с radio</title>
+  <style>
+    body { font: 16px/1.55 system-ui, sans-serif; margin: 40px; max-width: 820px; color: #111; }
+    nav a { margin-right: 12px; }
+    label { display: block; padding: 6px 8px; margin: 4px 0; border: 1px solid #ddd; border-radius: 6px; }
+    .task { border: 1px solid #e5e5e5; border-radius: 10px; padding: 16px; margin-top: 24px; }
+  </style>
+</head>
+<body>
+  <header>
+    <nav><a href="#">Главная</a><a href="#">Курсы</a><a href="#">Помощь</a></nav>
+  </header>
+  <main>
+    <h1>Итоговый тест по географии</h1>
+    <div class="task">
+      <p class="task-title">Вопрос 1. Какая река является самой длинной в Европе?</p>
+      <form>
+        <label data-correct="1"><input type="radio" name="q1" value="a" /> Волга</label>
+        <label><input type="radio" name="q1" value="b" /> Дунай</label>
+        <label><input type="radio" name="q1" value="c" /> Кама</label>
+        <label><input type="radio" name="q1" value="d" /> Днепр</label>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

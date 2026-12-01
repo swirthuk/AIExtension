@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Три вопроса на экране</title>
+  <style>
+    body { font: 16px/1.55 system-ui, sans-serif; margin: 40px; max-width: 860px; }
+    .task { border: 1px solid #e5e5e5; border-radius: 10px; padding: 16px; margin-bottom: 20px; }
+    label { display: block; margin: 5px 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Тест по общим знаниям</h1>
+
+    <div class="task">
+      <p>Вопрос 1. Сколько планет в Солнечной системе?</p>
+      <form>
+        <label><input type="radio" name="q1" value="1" /> 7</label>
+        <label data-correct="1"><input type="radio" name="q1" value="2" /> 8</label>
+        <label><input type="radio" name="q1" value="3" /> 9</label>
+      </form>
+    </div>
+
+    <div class="task">
+      <p>Вопрос 2. Столица Франции?</p>
+      <form>
+        <label><input type="radio" name="q2" value="1" /> Лион</label>
+        <label><input type="radio" name="q2" value="2" /> Марсель</label>
+        <label data-correct="1"><input type="radio" name="q2" value="3" /> Париж</label>
+      </form>
+    </div>
+
+    <div class="task">
+      <p>Вопрос 3. Кто написал роман «Война и мир»?</p>
+      <form>
+        <label><input type="radio" name="q3" value="1" /> Ф. М. Достоевский</label>
+        <label data-correct="1"><input type="radio" name="q3" value="2" /> Л. Н. Толстой</label>
+        <label><input type="radio" name="q3" value="3" /> А. П. Чехов</label>
+      </form>
+    </div>
+  </main>
+</body>
+</html>

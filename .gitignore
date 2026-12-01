@@ -1,0 +1,3 @@
+test/.chrome-*
+test/.ext/
+node_modules/

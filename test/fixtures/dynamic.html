@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Динамическая загрузка</title>
+  <style>
+    body { font: 16px/1.55 system-ui, sans-serif; margin: 40px; max-width: 820px; }
+    .options label { display: block; margin: 5px 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Онлайн-тест</h1>
+    <div id="root" aria-busy="true">Загрузка вопроса…</div>
+  </main>
+  <script>
+    setTimeout(function () {
+      document.getElementById('root').innerHTML =
+        '<div class="dynamic-question">' +
+        '<h2>Сколько планет в Солнечной системе?</h2>' +
+        '<div class="options">' +
+        '<label><input type="radio" name="d" value="7" /> 7</label>' +
+        '<label data-correct="1"><input type="radio" name="d" value="8" /> 8</label>' +
+        '<label><input type="radio" name="d" value="9" /> 9</label>' +
+        '</div></div>';
+    }, 800);
+  </script>
+</body>
+</html>

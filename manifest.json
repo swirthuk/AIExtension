@@ -1,16 +1,39 @@
 {
   "manifest_version": 3,
-  "name": "Mini AI — Компактный ИИ-помощник",
-  "version": "1.1.0",
-  "description": "Лёгкое расширение для мгновенных независимых ответов ИИ в компактном окне 360×400 px.",
+  "name": "Mini AI — ответы на вопросы страницы",
+  "version": "2.2.0",
+  "description": "Один клик по иконке: находит вопросы и варианты ответа на странице, спрашивает DeepSeek и мягко подсвечивает верные варианты.",
+  "minimum_chrome_version": "116",
   "action": {
-    "default_popup": "popup.html",
-    "default_title": "Mini AI — Быстрый запрос"
+    "default_title": "Mini AI — проанализировать вопрос на странице",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "32": "icons/icon32.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "32": "icons/icon32.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "background": {
+    "service_worker": "background.js",
+    "type": "module"
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
   },
   "permissions": [
+    "activeTab",
+    "scripting",
     "storage"
   ],
   "host_permissions": [
-    "https://*/*"
+    "https://api.deepseek.com/*",
+    "https://text.pollinations.ai/*"
   ]
 }

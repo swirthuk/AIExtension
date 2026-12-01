@@ -1,0 +1,140 @@
+/* Mini AI — settings page logic (no popup, no analysis here). */
+
+import { MODEL_CHOICES, getSettings, saveSettings } from './lib/settings.js';
+import { testConnection } from './api/index.js';
+
+const form = document.getElementById('settingsForm');
+const providerSelect = document.getElementById('provider');
+const apiKeyInput = document.getElementById('apiKey');
+const modelInput = document.getElementById('model');
+const modelChoices = document.getElementById('modelChoices');
+const baseUrlInput = document.getElementById('baseUrl');
+const thinkingInput = document.getElementById('thinking');
+const temperatureInput = document.getElementById('temperature');
+const temperatureValue = document.getElementById('temperatureValue');
+const maxTokensInput = document.getElementById('maxTokens');
+const timeoutInput = document.getElementById('timeoutMs');
+const extraInstructionInput = document.getElementById('extraInstruction');
+const themeSelect = document.getElementById('theme');
+const statusEl = document.getElementById('status');
+const saveBtn = document.getElementById('saveBtn');
+const testBtn = document.getElementById('testBtn');
+const toggleKeyBtn = document.getElementById('toggleKey');
+const versionEl = document.getElementById('buildVersion');
+
+for (const choice of MODEL_CHOICES) {
+  const option = document.createElement('option');
+  option.value = choice.id;
+  option.label = choice.label;
+  modelChoices.appendChild(option);
+}
+
+versionEl.textContent = `v${chrome.runtime.getManifest().version}`;
+
+function setStatus(message, kind = '') {
+  statusEl.textContent = message;
+  statusEl.dataset.kind = kind;
+}
+
+function syncProviderFields() {
+  const provider = providerSelect.value;
+  for (const field of document.querySelectorAll('[data-when]')) {
+    field.hidden = field.dataset.when !== provider;
+  }
+}
+
+function readForm() {
+  return {
+    provider: providerSelect.value,
+    apiKey: apiKeyInput.value.trim(),
+    model: modelInput.value.trim(),
+    baseUrl: baseUrlInput.value.trim(),
+    thinking: thinkingInput.checked,
+    temperature: Number(temperatureInput.value),
+    maxTokens: Number(maxTokensInput.value),
+    timeoutMs: Math.round(Number(timeoutInput.value) * 1000),
+    extraInstruction: extraInstructionInput.value.trim(),
+    theme: themeSelect.value
+  };
+}
+
+function fillForm(settings) {
+  providerSelect.value = settings.provider;
+  apiKeyInput.value = settings.apiKey;
+  modelInput.value = settings.model;
+  baseUrlInput.value = settings.baseUrl;
+  thinkingInput.checked = settings.thinking;
+  temperatureInput.value = String(settings.temperature);
+  temperatureValue.textContent = String(settings.temperature);
+  maxTokensInput.value = String(settings.maxTokens);
+  timeoutInput.value = String(Math.round(settings.timeoutMs / 1000));
+  extraInstructionInput.value = settings.extraInstruction;
+  themeSelect.value = settings.theme;
+  document.body.dataset.theme = settings.theme;
+  syncProviderFields();
+}
+
+providerSelect.addEventListener('change', () => {
+  syncProviderFields();
+  setStatus('');
+});
+
+temperatureInput.addEventListener('input', () => {
+  temperatureValue.textContent = temperatureInput.value;
+});
+
+themeSelect.addEventListener('change', () => {
+  document.body.dataset.theme = themeSelect.value;
+});
+
+toggleKeyBtn.addEventListener('click', () => {
+  const hidden = apiKeyInput.type === 'password';
+  apiKeyInput.type = hidden ? 'text' : 'password';
+  toggleKeyBtn.textContent = hidden ? 'Скрыть' : 'Показать';
+});
+
+form.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const values = readForm();
+  if (values.provider === 'deepseek' && !values.apiKey) {
+    setStatus('Укажите API-ключ DeepSeek или выберите публичный сервис.', 'error');
+    apiKeyInput.focus();
+    return;
+  }
+  saveBtn.disabled = true;
+  try {
+    fillForm(await saveSettings(values));
+    setStatus('Сохранено.', 'ok');
+  } catch (error) {
+    setStatus(`Не удалось сохранить: ${error?.message || error}`, 'error');
+  } finally {
+    saveBtn.disabled = false;
+  }
+});
+
+testBtn.addEventListener('click', async () => {
+  const values = readForm();
+  if (values.provider === 'deepseek' && !values.apiKey) {
+    setStatus('Сначала укажите API-ключ DeepSeek.', 'error');
+    return;
+  }
+  testBtn.disabled = true;
+  setStatus('Проверяю подключение…');
+  try {
+    const result = await testConnection({ ...values, timeoutMs: Math.min(values.timeoutMs, 30000) });
+    const note = result.resolvedIndex === null ? ' (ответ не сопоставлен с вариантом)' : '';
+    setStatus(`Подключение работает. Ответ модели: ${result.answer || '—'}${note}`, 'ok');
+  } catch (error) {
+    setStatus(error?.message || 'Подключение не удалось.', 'error');
+  } finally {
+    testBtn.disabled = false;
+  }
+});
+
+(async () => {
+  try {
+    fillForm(await getSettings());
+  } catch (error) {
+    setStatus(`Не удалось прочитать настройки: ${error?.message || error}`, 'error');
+  }
+})();

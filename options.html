@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Mini AI — настройки</title>
+  <link rel="stylesheet" href="options.css" />
+</head>
+<body data-theme="graphite">
+  <main class="page">
+    <header class="page-header">
+      <div>
+        <h1>Mini AI</h1>
+        <p class="lead">
+          Настройки анализа. Клик по иконке расширения запускает разбор текущей вкладки — отдельное окно не открывается.
+        </p>
+      </div>
+      <span id="buildVersion" class="version"></span>
+    </header>
+
+    <form id="settingsForm" novalidate>
+      <section class="card">
+        <h2>Провайдер ИИ</h2>
+        <div class="field">
+          <label for="provider">Способ подключения</label>
+          <select id="provider" name="provider">
+            <option value="deepseek">DeepSeek API (рекомендуется)</option>
+            <option value="pollinations">Публичный сервис без ключа (резервный)</option>
+          </select>
+        </div>
+
+        <div class="field" data-when="deepseek">
+          <label for="apiKey">API-ключ DeepSeek</label>
+          <div class="row">
+            <input id="apiKey" name="apiKey" type="password" autocomplete="off" spellcheck="false" placeholder="sk-…" />
+            <button id="toggleKey" class="ghost" type="button">Показать</button>
+          </div>
+          <p class="hint">
+            Ключ создаётся на <a href="https://platform.deepseek.com/api_keys" target="_blank" rel="noopener noreferrer">platform.deepseek.com</a>
+            и хранится только локально в профиле Chrome (<code>chrome.storage.local</code>), без синхронизации.
+          </p>
+        </div>
+
+        <div class="field">
+          <label for="model">Модель</label>
+          <input id="model" name="model" list="modelChoices" spellcheck="false" />
+          <datalist id="modelChoices"></datalist>
+          <p class="hint">Можно вписать любое имя модели, доступное вашему ключу.</p>
+        </div>
+
+        <div class="field" data-when="deepseek">
+          <label for="baseUrl">Базовый URL API</label>
+          <input id="baseUrl" name="baseUrl" spellcheck="false" />
+        </div>
+
+        <label class="checkbox">
+          <input id="thinking" name="thinking" type="checkbox" />
+          <span>Расширенное рассуждение (медленнее, но точнее на сложных вопросах)</span>
+        </label>
+      </section>
+
+      <section class="card">
+        <h2>Параметры запроса</h2>
+        <div class="grid">
+          <div class="field">
+            <label for="temperature">Температура: <output id="temperatureValue">0.2</output></label>
+            <input id="temperature" name="temperature" type="range" min="0" max="1.5" step="0.1" value="0.2" />
+          </div>
+          <div class="field">
+            <label for="maxTokens">Максимум токенов</label>
+            <input id="maxTokens" name="maxTokens" type="number" min="64" max="4096" step="64" />
+          </div>
+          <div class="field">
+            <label for="timeoutMs">Таймаут, секунд</label>
+            <input id="timeoutMs" name="timeoutMs" type="number" min="5" max="120" step="1" />
+          </div>
+        </div>
+
+        <div class="field">
+          <label for="extraInstruction">Дополнительная инструкция модели (необязательно)</label>
+          <textarea id="extraInstruction" name="extraInstruction" rows="3" placeholder="Например: отвечай на русском языке и выбирай наиболее полный вариант."></textarea>
+        </div>
+
+        <div class="field">
+          <label for="theme">Тема страницы настроек</label>
+          <select id="theme" name="theme">
+            <option value="graphite">Графитовая тёмная</option>
+            <option value="onyx">Глубокий оникс</option>
+            <option value="light">Светлая бумага</option>
+          </select>
+        </div>
+      </section>
+
+      <div class="actions">
+        <button id="saveBtn" class="primary" type="submit">Сохранить</button>
+        <button id="testBtn" class="ghost" type="button">Проверить подключение</button>
+        <span id="status" class="status" role="status" aria-live="polite"></span>
+      </div>
+    </form>
+
+    <section class="card note">
+      <h2>Как это работает</h2>
+      <ol>
+        <li>Откройте страницу с вопросом и вариантами ответа.</li>
+        <li>Нажмите на иконку Mini AI. Никаких окон и копирования текста.</li>
+        <li>Расширение читает вопрос и варианты, отправляет их модели и подсвечивает выбранный вариант прямо на странице.</li>
+        <li>Повторный клик по иконке убирает подсветку; тот же вопрос повторно не отправляется (ответ кешируется на 30 минут).</li>
+      </ol>
+      <p class="hint">
+        Расширение отправляет только текст вопроса и вариантов ответа — не всю страницу, не URL и не данные форм. Cookies и токены
+        сессий не читаются. Сессия DeepSeek на сайте не используется: авторизация идёт по API-ключу.
+      </p>
+    </section>
+  </main>
+  <script type="module" src="options.js"></script>
+</body>
+</html>
