@@ -15,8 +15,11 @@ export async function buildTempExtension() {
   }
   const manifestPath = path.join(EXT_DIR, 'manifest.json');
   const manifest = JSON.parse(await fs.readFile(manifestPath, 'utf8'));
-  // Test-only stand-in for the activeTab grant a toolbar click would provide.
-  manifest.host_permissions = [...new Set([...(manifest.host_permissions || []), 'http://127.0.0.1/*'])];
+  // Test-only stand-ins for the activeTab grant a toolbar click would provide
+  // (the local fixture server and, for the vision test, screenshot capture).
+  manifest.host_permissions = [
+    ...new Set([...(manifest.host_permissions || []), 'http://127.0.0.1/*', '<all_urls>'])
+  ];
   await fs.writeFile(manifestPath, JSON.stringify(manifest, null, 2));
   return EXT_DIR;
 }

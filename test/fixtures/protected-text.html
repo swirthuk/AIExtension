@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Текст, который нельзя скопировать</title>
+  <style>
+    body {
+      font: 16px/1.55 system-ui, sans-serif;
+      margin: 32px;
+      max-width: 820px;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    .task { border: 1px solid #e5e5e5; border-radius: 10px; padding: 14px 16px; margin-bottom: 18px; }
+    label { display: block; margin: 5px 0; }
+    .pseudo-question::before { content: "Сколько будет 2 + 2?"; }
+    .generated-option { padding: 6px 10px; min-height: 20px; border: 1px solid #ddd; border-radius: 6px; margin: 4px 0; }
+    .opt-january::before { content: "Январь"; }
+    .opt-february::before { content: "Февраль"; }
+    .opt-march::before { content: "Март"; }
+  </style>
+</head>
+<body oncopy="return false" oncut="return false" oncontextmenu="return false" onselectstart="return false">
+  <main>
+    <h1>Тест с защитой от копирования</h1>
+
+    <!-- 1. Вопрос и варианты внутри открытого shadow DOM -->
+    <div class="task" id="widget"></div>
+
+    <!-- 2. Текст вопроса отрисован через CSS ::before -->
+    <div class="task">
+      <div class="pseudo-question"></div>
+      <form>
+        <label data-correct="1"><input type="radio" name="p1" value="1" /> 4</label>
+        <label><input type="radio" name="p1" value="2" /> 5</label>
+        <label><input type="radio" name="p1" value="3" /> 22</label>
+      </form>
+    </div>
+
+    <!-- 3. Варианты отрисованы через CSS ::before -->
+    <div class="task">
+      <p>Выберите месяц, в котором 31 день:</p>
+      <div role="radiogroup">
+        <div role="radio" tabindex="0" class="generated-option opt-january" data-correct="1"></div>
+        <div role="radio" tabindex="0" class="generated-option opt-february"></div>
+        <div role="radio" tabindex="0" class="generated-option opt-march"></div>
+      </div>
+    </div>
+  </main>
+
+  <script>
+    const host = document.getElementById('widget');
+    const root = host.attachShadow({ mode: 'open' });
+    root.innerHTML = `
+      <div class="q">
+        <h2>Столица Японии?</h2>
+        <label data-correct="1"><input type="radio" name="s1" value="1" /> Токио</label>
+        <label><input type="radio" name="s1" value="2" /> Киото</label>
+        <label><input type="radio" name="s1" value="3" /> Осака</label>
+      </div>`;
+  </script>
+</body>
+</html>

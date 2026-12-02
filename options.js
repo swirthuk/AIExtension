@@ -10,6 +10,7 @@ const modelInput = document.getElementById('model');
 const modelChoices = document.getElementById('modelChoices');
 const baseUrlInput = document.getElementById('baseUrl');
 const thinkingInput = document.getElementById('thinking');
+const visionFallbackInput = document.getElementById('visionFallback');
 const temperatureInput = document.getElementById('temperature');
 const temperatureValue = document.getElementById('temperatureValue');
 const maxTokensInput = document.getElementById('maxTokens');
@@ -50,6 +51,7 @@ function readForm() {
     model: modelInput.value.trim(),
     baseUrl: baseUrlInput.value.trim(),
     thinking: thinkingInput.checked,
+    visionFallback: visionFallbackInput.checked,
     temperature: Number(temperatureInput.value),
     maxTokens: Number(maxTokensInput.value),
     timeoutMs: Math.round(Number(timeoutInput.value) * 1000),
@@ -64,6 +66,7 @@ function fillForm(settings) {
   modelInput.value = settings.model;
   baseUrlInput.value = settings.baseUrl;
   thinkingInput.checked = settings.thinking;
+  visionFallbackInput.checked = settings.visionFallback;
   temperatureInput.value = String(settings.temperature);
   temperatureValue.textContent = String(settings.temperature);
   maxTokensInput.value = String(settings.maxTokens);

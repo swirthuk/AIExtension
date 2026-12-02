@@ -133,6 +133,62 @@ function normalizeItem(item) {
 }
 
 /**
+ * Prompt for the vision fallback: the page is a screenshot (canvas, image, or
+ * otherwise unreadable markup) and the model must transcribe and solve it.
+ */
+export function buildVisionMessages(imageDataUrl) {
+  const system = [
+    'Ты читаешь скриншот страницы с учебным тестом. Текст может быть нарисован на canvas или быть картинкой.',
+    'Найди все вопросы и варианты ответа и выбери правильный вариант для каждого вопроса.',
+    'Ответ верни СТРОГО одним JSON-объектом без markdown:',
+    '{"answers":[{"n":1,"question":"текст вопроса","answer":"текст выбранного варианта","confidence":0.0,"explanation":"кратко"}]}',
+    'Правила:',
+    '- "answer" — дословный текст выбранного варианта со скриншота.',
+    '- Если вопрос не читается, верни "answer": "" и "confidence": 0.',
+    '- Если вариантов нет, сформулируй ответ сам.',
+    '- Никакого текста вне JSON.'
+  ].join('\n');
+
+  return [
+    { role: 'system', content: system },
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Прочитай тест на скриншоте и реши его. Верни JSON с ответами.' },
+        { type: 'image_url', image_url: { url: imageDataUrl, detail: 'high' } }
+      ]
+    }
+  ];
+}
+
+/** Parse the vision reply into [{question, answer, confidence, explanation}]. */
+export function parseVisionAnswers(raw, maxItems = 8) {
+  if (typeof raw !== 'string' || !raw.trim()) {
+    throw new MiniAiError('empty_response', 'Модель вернула пустой ответ');
+  }
+  const data = extractJsonObject(raw);
+  if (!data || typeof data !== 'object') {
+    throw new MiniAiError('invalid_json', 'Модель вернула ответ не в формате JSON', { raw: raw.slice(0, 300) });
+  }
+
+  const items = Array.isArray(data.answers) ? data.answers : Array.isArray(data) ? data : [data];
+  const out = [];
+  for (const item of items) {
+    if (!item || typeof item !== 'object') continue;
+    const answer = typeof item.answer === 'string' ? item.answer.trim().slice(0, 400) : '';
+    if (!answer) continue;
+    out.push({
+      question: typeof item.question === 'string' ? item.question.trim().slice(0, 400) : '',
+      answer,
+      confidence: clampConfidence(item.confidence) ?? 0.5,
+      explanation: typeof item.explanation === 'string' ? item.explanation.trim().slice(0, 500) : ''
+    });
+    if (out.length >= maxItems) break;
+  }
+  return out;
+}
+
+/**
  * Parse a batch answer.
  * @param {string} raw assistant message
  * @param {number} expectedCount number of questions sent

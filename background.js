@@ -7,6 +7,7 @@
  */
 
 import { requestAnswers } from './api/index.js';
+import { canUseVision, requestVisionAnswers } from './api/vision.js';
 import { MiniAiError } from './api/prompt.js';
 import { getSettings } from './lib/settings.js';
 
@@ -165,6 +166,44 @@ async function writeCache(hash, entry) {
 }
 
 // ---------------------------------------------------------------------------
+// Vision fallback for rasterised (uncopyable) text
+// ---------------------------------------------------------------------------
+
+async function runVisionFallback(tabId, settings) {
+  await setBadge(tabId, 'reading', 'Mini AI: читаю текст со скриншота…');
+
+  const tab = await chrome.tabs.get(tabId);
+  await chrome.tabs.update(tabId, { active: true }).catch(() => {});
+
+  // captureVisibleTab can hang when the window is not focused; never let that
+  // block the whole click.
+  let timer = null;
+  const image = await Promise.race([
+    chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 80 }),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(null), 5000);
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+  if (!image) throw new MiniAiError('vision_failed', 'Не удалось сделать скриншот страницы.');
+
+  await setBadge(tabId, 'asking', 'Mini AI: распознаю текст на изображении…');
+  const answers = await requestVisionAnswers(settings, image);
+  if (!answers.length) throw new MiniAiError('no_answer', 'На скриншоте не удалось прочитать вопросы.');
+
+  const summary = answers
+    .slice(0, 4)
+    .map((answer, index) => `${index + 1}) ${answer.answer}`)
+    .join('; ');
+  const tail = answers.length > 4 ? `; ещё ${answers.length - 4}` : '';
+  await notifyFrame(tabId, `Текст на странице — изображение. Ответы: ${summary}${tail}`.slice(0, 320));
+  await setBadge(tabId, 'result', `Mini AI: прочитано со скриншота, ответов: ${answers.length}`);
+
+  return { status: 'vision', total: answers.length, answers };
+}
+
+// ---------------------------------------------------------------------------
 // Error messages
 // ---------------------------------------------------------------------------
 
@@ -233,6 +272,18 @@ async function runForTab(tab, { force = false } = {}) {
     let found = await analyzeFrames(tabId, 0);
     if (!found.length) found = await analyzeFrames(tabId, ANALYSIS_WAIT_MS);
     if (!found.length) {
+      // Nothing readable in the DOM: try reading the page as an image.
+      if (settings.visionFallback && canUseVision(settings)) {
+        try {
+          return await runVisionFallback(tabId, settings);
+        } catch (error) {
+          const visionMessage = friendlyMessage(error);
+          await setBadge(tabId, 'error', `Mini AI: ${visionMessage}`);
+          await notifyFrame(tabId, visionMessage);
+          return { status: 'error', code: error?.code || 'vision_failed', message: visionMessage };
+        }
+      }
+
       const message = 'Не удалось найти вопрос и варианты ответа на странице.';
       await setBadge(tabId, 'error', `Mini AI: ${message}`);
       await notifyFrame(tabId, message);
@@ -367,6 +418,7 @@ async function runForTab(tab, { force = false } = {}) {
       status: 'highlighted',
       highlighted: applied.applied.length,
       total,
+      questions: groups.map((group) => group.question),
       results: applied.applied,
       skipped,
       failed: [

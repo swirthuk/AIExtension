@@ -1,4 +1,4 @@
-﻿/*
+/*
  * Mini AI — content script (classic script, isolated world).
  *
  * Injected on demand by the service worker after the user clicks the toolbar
@@ -257,5 +257,5 @@
     };
   }
 
-  globalThis.__miniAI = { analyze, applyResults, clear, getState, notify, version: '2.2.0' };
+  globalThis.__miniAI = { analyze, applyResults, clear, getState, notify, version: '2.3.0' };
 })();

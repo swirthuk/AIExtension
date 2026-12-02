@@ -29,7 +29,7 @@ function buildBody(settings, messages, includeThinking) {
   return body;
 }
 
-function mapHttpError(status, detail) {
+export function mapHttpError(status, detail) {
   const suffix = detail ? `: ${detail}` : '';
   if (status === 401) return new MiniAiError('unauthorized', 'Неверный API-ключ DeepSeek. Проверьте ключ в настройках.', { status });
   if (status === 402) return new MiniAiError('insufficient_balance', 'На балансе DeepSeek недостаточно средств.', { status });
@@ -39,7 +39,7 @@ function mapHttpError(status, detail) {
   return new MiniAiError('http_error', `Ошибка DeepSeek (HTTP ${status})${suffix}`, { status });
 }
 
-async function readErrorDetail(response) {
+export async function readErrorDetail(response) {
   try {
     const text = await response.text();
     if (!text) return '';

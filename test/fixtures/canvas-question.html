@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Вопрос на canvas</title>
+  <style>
+    body { font: 16px/1.55 system-ui, sans-serif; margin: 32px; max-width: 900px; }
+    canvas { border: 1px solid #e2e2e2; border-radius: 10px; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Тест (текст отрисован на canvas)</h1>
+    <canvas id="board" width="760" height="300"></canvas>
+  </main>
+  <script>
+    const ctx = document.getElementById('board').getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, 760, 300);
+    ctx.fillStyle = '#111111';
+    ctx.font = '20px system-ui, sans-serif';
+    ctx.fillText('Вопрос 1. Столица Японии?', 28, 48);
+    ctx.font = '17px system-ui, sans-serif';
+    ['Токио', 'Киото', 'Осака'].forEach(function (option, index) {
+      ctx.beginPath();
+      ctx.arc(40, 104 + index * 44, 8, 0, Math.PI * 2);
+      ctx.strokeStyle = '#888';
+      ctx.stroke();
+      ctx.fillStyle = '#111111';
+      ctx.fillText(option, 66, 111 + index * 44);
+    });
+    ctx.fillStyle = '#666666';
+    ctx.font = '15px system-ui, sans-serif';
+    ctx.fillText('Текст нельзя выделить и скопировать: это пиксели, а не DOM', 28, 262);
+  </script>
+</body>
+</html>

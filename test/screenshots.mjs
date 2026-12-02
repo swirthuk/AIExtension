@@ -85,6 +85,11 @@ await evaluate(swSession, `(async () => {
     try {
       const body = JSON.parse(init.body);
       const content = body.messages[1].content;
+      if (Array.isArray(content)) {
+        return envelope(JSON.stringify({
+          answers: [{ n: 1, question: 'Столица Японии?', answer: 'Токио', confidence: 0.92, explanation: 'Прочитано со скриншота.' }]
+        }));
+      }
       questions = JSON.parse(content.slice(content.lastIndexOf('\\n\\n') + 2)).questions || [];
     } catch {}
     const known = {
@@ -127,6 +132,21 @@ const optionsPage = await openTab(`chrome-extension://${extensionId}/options.htm
 await sleep(700);
 const optionsShot = await send('Page.captureScreenshot', { format: 'png' }, optionsPage.sessionId);
 await fs.writeFile(path.join(OUT, 'options.png'), Buffer.from(optionsShot.data, 'base64'));
+
+// Vision fallback: canvas-rendered question, answer shown in the notice.
+await evaluate(swSession, `(async () => {
+  const key = 'mini_ai_settings_v2';
+  const data = await chrome.storage.local.get(key);
+  data[key].visionFallback = true;
+  await chrome.storage.local.set({ [key]: data[key] });
+  return 'ok';
+})()`);
+const canvasPage = await openTab(`${base}/canvas-question.html`);
+const canvasTabId = await evaluate(swSession, `chrome.tabs.query({}).then(ts => ts.find(t => t.url === ${JSON.stringify(`${base}/canvas-question.html`)})?.id)`);
+await evaluate(swSession, `(async () => { await self.__miniAiRunForTab({ id: ${canvasTabId} }, { force: true }); return 'done'; })()`);
+await sleep(400);
+const canvasShot = await send('Page.captureScreenshot', { format: 'png' }, canvasPage.sessionId);
+await fs.writeFile(path.join(OUT, 'vision.png'), Buffer.from(canvasShot.data, 'base64'));
 
 await send('Browser.close').catch(() => {});
 child.kill();

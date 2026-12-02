@@ -57,6 +57,16 @@
           <input id="thinking" name="thinking" type="checkbox" />
           <span>Расширенное рассуждение (медленнее, но точнее на сложных вопросах)</span>
         </label>
+
+        <label class="checkbox">
+          <input id="visionFallback" name="visionFallback" type="checkbox" />
+          <span>Читать текст, отрисованный как изображение (canvas, картинки)</span>
+        </label>
+        <p class="hint">
+          Если текст вопроса нельзя прочитать из DOM, расширение отправит модели скриншот видимой области
+          страницы. Это единственный случай, когда со страницы уходит изображение; работает на
+          <code>deepseek-flash</code>. Снимите галочку, если это недопустимо.
+        </p>
       </section>
 
       <section class="card">

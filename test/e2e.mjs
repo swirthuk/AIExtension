@@ -213,7 +213,7 @@ async function launchChrome() {
 async function installStub() {
   await swEval(`
     (async () => {
-      self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, fail: false, failFromCall: 0, delay: 0, calls: 0 };
+      self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', vision: null };
       self.fetch = async function (url, init) {
         self.__stub.calls += 1;
         if (self.__stub.delay) await new Promise((r) => setTimeout(r, self.__stub.delay));
@@ -231,6 +231,15 @@ async function installStub() {
         try {
           const body = JSON.parse(init.body);
           const content = body.messages[1].content;
+          if (Array.isArray(content)) {
+            self.__stub.visionCalls += 1;
+            const image = content.find((part) => part.type === 'image_url');
+            self.__stub.lastImage = image?.image_url?.url || '';
+            const vision = self.__stub.vision || [
+              { n: 1, question: 'Столица Японии?', answer: 'Токио', confidence: 0.9, explanation: 'vision stub' }
+            ];
+            return envelope(JSON.stringify({ answers: vision }));
+          }
           payload = JSON.parse(content.slice(content.lastIndexOf('\\n\\n') + 2));
         } catch {}
 
@@ -248,7 +257,7 @@ async function installStub() {
         mini_ai_settings_v2: {
           provider: 'deepseek', apiKey: 'test-key', model: 'deepseek-flash',
           baseUrl: 'https://api.deepseek.com', temperature: 0.2, maxTokens: 512,
-          thinking: false, timeoutMs: 15000, theme: 'graphite', extraInstruction: ''
+          thinking: false, visionFallback: false, timeoutMs: 15000, theme: 'graphite', extraInstruction: ''
         }
       });
       return 'ok';
@@ -258,7 +267,7 @@ async function installStub() {
 
 async function setStub(patch) {
   await swEval(`(async () => {
-    self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, fail: false, failFromCall: 0, delay: 0, calls: 0 };
+    self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', vision: null };
     Object.assign(self.__stub, ${JSON.stringify(patch)});
     await chrome.storage.session.clear();
     return 'ok';
@@ -310,11 +319,23 @@ async function pageSnapshot(page) {
     page.sessionId,
     `(() => {
       const bodyText = document.body ? document.body.innerText : '';
+      const deepHighlights = () => {
+        const out = [];
+        const walk = (root) => {
+          for (const el of root.querySelectorAll('*')) {
+            if (el.hasAttribute('data-mini-ai-highlight')) out.push(el);
+            if (el.shadowRoot) walk(el.shadowRoot);
+          }
+        };
+        walk(document);
+        return out;
+      };
+      const elements = deepHighlights();
       return {
         bodyText,
         scrollHeight: document.documentElement.scrollHeight,
-        highlightCount: document.querySelectorAll('[data-mini-ai-highlight]').length,
-        highlighted: [...document.querySelectorAll('[data-mini-ai-highlight]')].map((el) => ({
+        highlightCount: elements.length,
+        highlighted: elements.map((el) => ({
           text: (el.innerText || '').trim().replace(/\\s+/g, ' '),
           correct: el.getAttribute('data-correct') === '1',
           className: el.className,
@@ -323,6 +344,10 @@ async function pageSnapshot(page) {
           tag: el.tagName
         })),
         notice: Boolean(document.getElementById('mini-ai-notice-host')),
+        noticeText: (() => {
+          const host = document.getElementById('mini-ai-notice-host');
+          return host && host.shadowRoot ? host.shadowRoot.textContent : '';
+        })(),
         injectedNodes: document.querySelectorAll('[class*="mini-ai"]').length
       };
     })()`
@@ -465,6 +490,78 @@ async function main() {
       assert.equal(after.highlightCount, result.highlighted);
       assert.equal(after.highlighted.filter((entry) => entry.correct).length, result.highlighted);
       assert.ok(result.failed.length >= 1, 'failed chunk was not reported');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('copy-protected text: shadow DOM, CSS content and blocked copy', async () => {
+    const page = await openPage(`${baseUrl}/protected-text.html`);
+    try {
+      await setStub({
+        confidence: 0.9,
+        answers: {
+          'Столица Японии': 'Токио',
+          'Сколько будет 2 + 2': '4',
+          'Выберите месяц': 'Январь'
+        }
+      });
+      const before = await pageSnapshot(page);
+      const result = await runAnalysis(page.tabId, { force: true });
+      const after = await pageSnapshot(page);
+
+
+      assert.equal(result.status, 'highlighted', JSON.stringify(result));
+      assert.equal(result.highlighted, 3, JSON.stringify(result));
+      assert.equal(after.highlightCount, 3, `expected three highlights, got ${after.highlightCount}`);
+      assert.equal(after.highlighted.filter((entry) => entry.correct).length, 3, 'a wrong option was highlighted');
+      assert.equal(after.bodyText, before.bodyText, 'page text changed by the extension');
+      assert.equal(after.scrollHeight, before.scrollHeight, 'page layout shifted');
+      assert.equal(await swEval('self.__stub.calls'), 1, 'questions should be batched');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('canvas-only text is read through the vision fallback', async () => {
+    const page = await openPage(`${baseUrl}/canvas-question.html`);
+    const setVision = (enabled) =>
+      swEval(`(async () => {
+        const key = 'mini_ai_settings_v2';
+        const data = await chrome.storage.local.get(key);
+        const settings = data[key];
+        settings.visionFallback = ${enabled ? 'true' : 'false'};
+        await chrome.storage.local.set({ [key]: settings });
+        return 'ok';
+      })()`);
+    try {
+      await setStub({});
+      await setVision(true);
+
+      const result = await runAnalysis(page.tabId, { force: true });
+      const snapshot = await pageSnapshot(page);
+
+      assert.equal(result.status, 'vision', JSON.stringify(result));
+      assert.equal(result.total, 1);
+      assert.equal(result.answers[0].answer, 'Токио');
+      assert.equal(await swEval('self.__stub.visionCalls'), 1, 'screenshot was not sent to the vision model');
+      assert.match(await swEval('self.__stub.lastImage'), /^data:image\/jpeg;base64,/);
+      assert.equal(snapshot.highlightCount, 0, 'nothing to highlight on a canvas page');
+      assert.equal(snapshot.notice, true);
+      assert.match(snapshot.noticeText, /Токио/);
+    } finally {
+      await closePage(page);
+      await setVision(false);
+    }
+  });
+
+  await check('vision fallback stays off when disabled', async () => {
+    const page = await openPage(`${baseUrl}/canvas-question.html`);
+    try {
+      await setStub({});
+      const result = await runAnalysis(page.tabId, { force: true });
+      assert.equal(result.status, 'not_found', JSON.stringify(result));
+      assert.equal(await swEval('self.__stub.visionCalls'), 0, 'vision must not run when disabled');
     } finally {
       await closePage(page);
     }

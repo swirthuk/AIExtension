@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Mini AI — ответы на вопросы страницы",
-  "version": "2.2.0",
+  "version": "2.3.0",
   "description": "Один клик по иконке: находит вопросы и варианты ответа на странице, спрашивает DeepSeek и мягко подсвечивает верные варианты.",
   "minimum_chrome_version": "116",
   "action": {
