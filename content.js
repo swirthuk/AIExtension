@@ -218,15 +218,15 @@
       width: min(380px, calc(100vw - 32px));
       max-height: min(70vh, 560px);
       overflow: auto;
-      background: rgba(24, 26, 32, 0.68);
-      -webkit-backdrop-filter: blur(10px) saturate(1.15);
-      backdrop-filter: blur(10px) saturate(1.15);
+      background: rgba(24, 26, 32, 0.3);
+      -webkit-backdrop-filter: blur(6px) saturate(1.08);
+      backdrop-filter: blur(6px) saturate(1.08);
       color: #e6e8ee;
-      border: 1px solid rgba(255, 255, 255, 0.1);
+      border: 1px solid rgba(255, 255, 255, 0.07);
       border-radius: 12px;
-      box-shadow: 0 8px 26px rgba(0, 0, 0, 0.2);
+      box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
       box-sizing: border-box;
-      transition: background-color 0.18s ease, box-shadow 0.18s ease;
+      transition: background-color 0.2s ease, box-shadow 0.2s ease, opacity 0.2s ease;
     }
     .card:hover, .card:focus-within {
       background: rgba(24, 26, 32, 0.9);
@@ -236,12 +236,12 @@
     .head {
       display: flex; align-items: flex-start; gap: 8px;
       padding: 10px 12px;
-      border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+      border-bottom: 1px solid rgba(255, 255, 255, 0.06);
       position: sticky; top: 0;
-      background: rgba(24, 26, 32, 0.5);
-      -webkit-backdrop-filter: blur(8px);
-      backdrop-filter: blur(8px);
-      transition: background-color 0.18s ease;
+      background: rgba(24, 26, 32, 0.2);
+      -webkit-backdrop-filter: blur(4px);
+      backdrop-filter: blur(4px);
+      transition: background-color 0.2s ease;
     }
     .card:hover .head, .card:focus-within .head { background: rgba(24, 26, 32, 0.86); }
     .titles { flex: 1; min-width: 0; }
@@ -256,8 +256,8 @@
     .item {
       display: grid; gap: 5px; min-width: 0;
       padding: 9px 10px;
-      background: rgba(255, 255, 255, 0.035);
-      border: 1px solid rgba(255, 255, 255, 0.07);
+      background: rgba(255, 255, 255, 0.025);
+      border: 1px solid rgba(255, 255, 255, 0.05);
       border-radius: 9px;
     }
     .question { color: #b7bdc9; font-size: 12px; overflow-wrap: anywhere; }
@@ -266,8 +266,8 @@
       font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, "Liberation Mono", monospace;
       font-size: 12px; font-weight: 500; line-height: 1.45;
       white-space: pre; overflow-x: auto; max-width: 100%;
-      padding: 8px 9px; background: rgba(0, 0, 0, 0.2);
-      border: 1px solid rgba(255, 255, 255, 0.07); border-radius: 7px; tab-size: 2;
+      padding: 8px 9px; background: rgba(0, 0, 0, 0.14);
+      border: 1px solid rgba(255, 255, 255, 0.05); border-radius: 7px; tab-size: 2;
     }
     .explanation { color: #a9b0bd; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; user-select: text; }
     .meta { color: #7f8795; font-size: 11px; }
@@ -693,6 +693,6 @@
     clear,
     getState,
     notify,
-    version: '2.5.2'
+    version: '2.5.3'
   };
 })();
