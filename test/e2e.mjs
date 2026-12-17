@@ -213,9 +213,14 @@ async function launchChrome() {
 async function installStub() {
   await swEval(`
     (async () => {
-      self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', vision: null };
+      self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', vision: null };
       self.fetch = async function (url, init) {
         self.__stub.calls += 1;
+        self.__stub.lastUrl = String(url);
+        try {
+          const parsedBody = JSON.parse(init.body);
+          self.__stub.lastSystem = parsedBody.messages?.[0]?.content || '';
+        } catch {}
         if (self.__stub.delay) await new Promise((r) => setTimeout(r, self.__stub.delay));
         const envelope = (content) => new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
           status: 200, headers: { 'content-type': 'application/json' }
@@ -225,9 +230,12 @@ async function installStub() {
             status: 500, headers: { 'content-type': 'application/json' }
           });
         }
+        if (Array.isArray(self.__stub.rawSequence) && self.__stub.rawSequence.length) {
+          return envelope(self.__stub.rawSequence.shift());
+        }
         if (self.__stub.raw !== null) return envelope(self.__stub.raw);
 
-        let payload = { questions: [] };
+        let payload = {};
         try {
           const body = JSON.parse(init.body);
           const content = body.messages[1].content;
@@ -240,8 +248,32 @@ async function installStub() {
             ];
             return envelope(JSON.stringify({ answers: vision }));
           }
-          payload = JSON.parse(content.slice(content.lastIndexOf('\\n\\n') + 2));
+          try {
+            payload = JSON.parse(content);
+          } catch {
+            payload = JSON.parse(content.slice(content.lastIndexOf('\\n\\n') + 2));
+          }
         } catch {}
+
+        if (payload.text !== undefined) {
+          return envelope(JSON.stringify({
+            answer: self.__stub.answer || 'Ответ на выделение',
+            explanation: self.__stub.selectionExplanation || 'проверка',
+            confidence: self.__stub.confidence
+          }));
+        }
+
+        if (Array.isArray(payload.tasks)) {
+          const openAnswers = payload.tasks.map((task) => {
+            let answer = self.__stub.answer || ('Ответ ' + task.n);
+            if (self.__stub.answers) {
+              const key = Object.keys(self.__stub.answers).find((token) => task.task.includes(token));
+              if (key) answer = self.__stub.answers[key];
+            }
+            return { n: task.n, answer, confidence: self.__stub.confidence, explanation: 'проверка' };
+          });
+          return envelope(JSON.stringify({ answers: openAnswers }));
+        }
 
         const answers = (payload.questions || []).map((question) => {
           let answer = self.__stub.answer;
@@ -267,7 +299,7 @@ async function installStub() {
 
 async function setStub(patch) {
   await swEval(`(async () => {
-    self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', vision: null };
+    self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', vision: null };
     Object.assign(self.__stub, ${JSON.stringify(patch)});
     await chrome.storage.session.clear();
     return 'ok';
@@ -298,10 +330,14 @@ async function openPage(url) {
     if (ready === 'complete') break;
     await sleep(100);
   }
-  const tabId = await swEval(`chrome.tabs.query({}).then(ts => {
-    const tab = ts.find(t => t.url && t.url === ${JSON.stringify(url)});
-    return tab ? tab.id : null;
-  })`);
+  let tabId = null;
+  for (let attempt = 0; attempt < 30 && tabId == null; attempt += 1) {
+    tabId = await swEval(`chrome.tabs.query({}).then(ts => {
+      const tab = ts.find(t => t.url && t.url === ${JSON.stringify(url)});
+      return tab ? tab.id : null;
+    })`);
+    if (tabId == null) await sleep(100);
+  }
   if (tabId == null) throw new Error(`tab not found for ${url}`);
   return { sessionId, targetId, tabId, consoleErrors };
 }
@@ -347,6 +383,15 @@ async function pageSnapshot(page) {
         noticeText: (() => {
           const host = document.getElementById('mini-ai-notice-host');
           return host && host.shadowRoot ? host.shadowRoot.textContent : '';
+        })(),
+        panel: Boolean(document.getElementById('mini-ai-panel-host')),
+        panelText: (() => {
+          const host = document.getElementById('mini-ai-panel-host');
+          return host && host.shadowRoot ? host.shadowRoot.textContent : '';
+        })(),
+        panelCode: (() => {
+          const host = document.getElementById('mini-ai-panel-host');
+          return Boolean(host && host.shadowRoot && host.shadowRoot.querySelector('.answer.code'));
         })(),
         injectedNodes: document.querySelectorAll('[class*="mini-ai"]').length
       };
@@ -547,8 +592,8 @@ async function main() {
       assert.equal(await swEval('self.__stub.visionCalls'), 1, 'screenshot was not sent to the vision model');
       assert.match(await swEval('self.__stub.lastImage'), /^data:image\/jpeg;base64,/);
       assert.equal(snapshot.highlightCount, 0, 'nothing to highlight on a canvas page');
-      assert.equal(snapshot.notice, true);
-      assert.match(snapshot.noticeText, /Токио/);
+      assert.equal(snapshot.panel, true, 'vision answers were not shown in the panel');
+      assert.match(snapshot.panelText, /Токио/);
     } finally {
       await closePage(page);
       await setVision(false);
@@ -583,8 +628,8 @@ async function main() {
     }
   });
 
-  await check('no options on page -> graceful error, no highlight', async () => {
-    const page = await openPage(`${baseUrl}/no-options.html`);
+  await check('page without tasks -> graceful error, no highlight', async () => {
+    const page = await openPage(`${baseUrl}/plain.html`);
     try {
       const result = await runAnalysis(page.tabId, { force: true });
       assert.equal(result.status, 'not_found', JSON.stringify(result));
@@ -592,6 +637,299 @@ async function main() {
       assert.equal(snapshot.highlightCount, 0);
       assert.equal(snapshot.notice, true, 'user was not told about the failure');
     } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('open question with a textarea -> answer in panel with insert button', async () => {
+    const page = await openPage(`${baseUrl}/no-options.html`);
+    try {
+      await setStub({ answer: 'TCP надёжный, UDP быстрый', confidence: 0.85 });
+      const before = await pageSnapshot(page);
+      const result = await runAnalysis(page.tabId, { force: true });
+      const after = await pageSnapshot(page);
+
+      assert.equal(result.status, 'answered', JSON.stringify(result));
+      assert.equal(result.answered, 1, JSON.stringify(result));
+      assert.equal(result.highlighted, 0);
+      assert.equal(after.highlightCount, 0);
+      assert.equal(after.panel, true, 'answer panel was not shown');
+      assert.match(after.panelText, /TCP надёжный, UDP быстрый/);
+      assert.match(after.panelText, /Вставить в поле/);
+      assert.equal(after.bodyText, before.bodyText, 'page text changed by the extension');
+      assert.equal(after.scrollHeight, before.scrollHeight, 'page layout shifted');
+
+      // An empty answer field is filled automatically when the answer arrives.
+      assert.equal(
+        await evaluate(page.sessionId, `document.querySelector('textarea').value`),
+        'TCP надёжный, UDP быстрый',
+        'answer was not auto-inserted into the textarea'
+      );
+
+      // The insert button writes the answer into the page's textarea.
+      await evaluate(
+        page.sessionId,
+        `(() => {
+          const host = document.getElementById('mini-ai-panel-host');
+          const buttons = [...host.shadowRoot.querySelectorAll('button')];
+          const insert = buttons.find((button) => button.textContent === 'Вставить в поле');
+          insert.click();
+          return true;
+        })()`
+      );
+      assert.equal(await evaluate(page.sessionId, `document.querySelector('textarea').value`), 'TCP надёжный, UDP быстрый');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('page with only open tasks -> every answer is shown in one panel', async () => {
+    const page = await openPage(`${baseUrl}/open-tasks.html`);
+    try {
+      await setStub({
+        confidence: 0.88,
+        answers: {
+          'x + 2 = 5': 'x = 3',
+          'почему небо синее': 'Из-за рассеяния света',
+          'Сколько планет': '8',
+          'TCP от UDP': 'TCP надёжный, UDP нет'
+        }
+      });
+      const before = await pageSnapshot(page);
+      const result = await runAnalysis(page.tabId, { force: true });
+      const after = await pageSnapshot(page);
+
+      assert.equal(result.status, 'answered', JSON.stringify(result));
+      assert.equal(result.answered, 4, JSON.stringify(result));
+      assert.equal(result.total, 4, JSON.stringify(result));
+      assert.equal(after.highlightCount, 0);
+      assert.equal(after.panel, true, 'answer panel was not shown');
+      assert.match(after.panelText, /x = 3/);
+      assert.match(after.panelText, /Из-за рассеяния света/);
+      assert.match(after.panelText, /8/);
+      assert.match(after.panelText, /TCP надёжный, UDP нет/);
+      assert.equal(after.bodyText, before.bodyText, 'page text changed by the extension');
+      assert.equal(after.scrollHeight, before.scrollHeight, 'page layout shifted');
+      assert.equal(await swEval('self.__stub.calls'), 1, 'open tasks were not batched into one request');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('code task: full Java answer is auto-inserted into the essay field', async () => {
+    const page = await openPage(`${baseUrl}/code-task.html`);
+    try {
+      const padding = Array.from(
+        { length: 40 },
+        (_, index) => `    // строка ${index + 1}: проверка сохранения длинного ответа`
+      ).join('\n');
+      const javaCode = [
+        'public class BubbleSort {',
+        '    public static void main(String[] args) {',
+        '        int[] arr = {5, 2, 9, 1, 5, 6};',
+        '        bubbleSort(arr);',
+        '        System.out.println(java.util.Arrays.toString(arr));',
+        '    }',
+        '',
+        '    public static void bubbleSort(int[] arr) {',
+        '        int n = arr.length;',
+        '        for (int i = 0; i < n - 1; i++) {',
+        '            boolean swapped = false;',
+        '            for (int j = 0; j < n - 1 - i; j++) {',
+        '                if (arr[j] > arr[j + 1]) {',
+        '                    int tmp = arr[j];',
+        '                    arr[j] = arr[j + 1];',
+        '                    arr[j + 1] = tmp;',
+        '                    swapped = true;',
+        '                }',
+        '            }',
+        '            if (!swapped) break;',
+        '        }',
+        '    }',
+        '}',
+        padding
+      ].join('\n');
+      assert.ok(javaCode.length > 1200, 'fixture code must exceed the old 1200-char limit');
+      await setStub({
+        confidence: 0.95,
+        answers: { 'сортировку': '```java\n' + javaCode + '\n```' }
+      });
+
+      const before = await pageSnapshot(page);
+      const result = await runAnalysis(page.tabId, { force: true });
+      const after = await pageSnapshot(page);
+
+      assert.equal(result.status, 'answered', JSON.stringify(result));
+      assert.equal(result.answered, 1, JSON.stringify(result));
+      assert.equal(result.total, 1, JSON.stringify(result));
+      assert.match(result.openResults[0].question, /Напиши сортировку пузырьком/);
+      assert.equal(after.panel, true, 'code answer panel was not shown');
+      assert.equal(after.panelCode, true, 'code is not rendered in monospace block');
+      assert.match(after.panelText, /public class BubbleSort/);
+      assert.match(after.panelText, /Копировать код/);
+      assert.equal(await swEval('self.__stub.calls'), 1, 'code tasks should be sent in one request');
+
+      const systemPrompt = await swEval('self.__stub.lastSystem');
+      assert.match(systemPrompt, /на языке Java/, 'Java default was not requested from the model');
+      assert.match(systemPrompt, /без markdown-ограждений/);
+
+      const fieldValue = await evaluate(page.sessionId, `document.querySelector('textarea').value`);
+      assert.equal(fieldValue, javaCode, 'Java code was not auto-inserted cleanly into the field');
+      assert.ok(fieldValue.length > 1200, 'long code answer was truncated');
+      assert.equal(fieldValue.includes('```'), false, 'markdown fences leaked into the answer field');
+      assert.equal(
+        await evaluate(page.sessionId, `document.querySelector('textarea').placeholder`),
+        'Пространство для эссе'
+      );
+      assert.equal(after.bodyText, before.bodyText, 'page text changed by the extension');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('code task: a wrong-language answer is corrected to Java', async () => {
+    const page = await openPage(`${baseUrl}/code-task.html`);
+    try {
+      const javaCode = 'public class BubbleSort {\n    public static void main(String[] args) {}\n}';
+      const pythonFirst = JSON.stringify({
+        answers: [
+          {
+            n: 1,
+            answer: 'def bubble_sort(arr):\n    return sorted(arr)',
+            explanation: 'python stub',
+            confidence: 0.9
+          }
+        ]
+      });
+      const javaSecond = JSON.stringify({
+        answers: [{ n: 1, answer: javaCode, explanation: 'java stub', confidence: 0.95 }]
+      });
+      await setStub({ rawSequence: [pythonFirst, javaSecond] });
+
+      const result = await runAnalysis(page.tabId, { force: true });
+      const calls = await swEval('self.__stub.calls');
+      const systemPrompt = await swEval('self.__stub.lastSystem');
+
+      assert.equal(result.status, 'answered', JSON.stringify(result));
+      assert.equal(calls, 2, 'wrong-language answer should trigger exactly one correction request');
+      assert.match(systemPrompt, /предыдущий ответ был не на языке Java/);
+      assert.match(systemPrompt, /строго на языке Java/);
+      const fieldValue = await evaluate(page.sessionId, `document.querySelector('textarea').value`);
+      assert.equal(fieldValue, javaCode, 'final Java answer was not auto-inserted');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('code task: contenteditable essay field is filled automatically', async () => {
+    const page = await openPage(`${baseUrl}/code-task-editor.html`);
+    try {
+      const javaCode = 'public class BubbleSort {\n    static void sort(int[] a) {}\n}';
+      await setStub({ confidence: 0.9, answers: { 'сортировку': javaCode } });
+      const result = await runAnalysis(page.tabId, { force: true });
+      const snapshot = await pageSnapshot(page);
+
+      assert.equal(result.status, 'answered', JSON.stringify(result));
+      assert.equal(snapshot.panel, true, 'code answer panel was not shown');
+      assert.equal(snapshot.panelCode, true);
+      const editorText = await evaluate(page.sessionId, `document.querySelector('.editor').textContent`);
+      assert.equal(editorText, javaCode, 'code was not inserted into the contenteditable field');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('choice question + open task on one page -> highlight and panel together', async () => {
+    const page = await openPage(`${baseUrl}/mixed-tasks.html`);
+    try {
+      await setStub({
+        confidence: 0.9,
+        answers: {
+          'Столица Франции': 'Париж',
+          'почему идёт дождь': 'Вода испаряется и конденсируется'
+        }
+      });
+      const before = await pageSnapshot(page);
+      const result = await runAnalysis(page.tabId, { force: true });
+      const after = await pageSnapshot(page);
+
+      assert.equal(result.status, 'highlighted', JSON.stringify(result));
+      assert.equal(result.highlighted, 1, JSON.stringify(result));
+      assert.equal(result.answered, 1, JSON.stringify(result));
+      assert.equal(result.total, 2, JSON.stringify(result));
+      assert.equal(after.highlightCount, 1);
+      assert.equal(after.highlighted[0].correct, true, 'wrong option highlighted');
+      assert.equal(after.panel, true, 'panel with the open answer was not shown');
+      assert.match(after.panelText, /Вода испаряется и конденсируется/);
+      assert.equal(after.bodyText, before.bodyText, 'page text changed by the extension');
+      assert.equal(after.scrollHeight, before.scrollHeight, 'page layout shifted');
+      assert.equal(await swEval('self.__stub.calls'), 2, 'choice and open tasks should be two requests');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('context menu: answer for selected text is shown in the panel', async () => {
+    const page = await openPage(`${baseUrl}/plain.html`);
+    try {
+      await setStub({ answer: 'Канберра', selectionExplanation: 'Столица Австралии', confidence: 0.95 });
+      const result = await swEval(
+        `self.__miniAiRunSelection(${page.tabId}, 'Столица Австралии?')`
+      );
+      const snapshot = await pageSnapshot(page);
+      assert.equal(result.status, 'answered', JSON.stringify(result));
+      assert.equal(result.answer, 'Канберра');
+      assert.equal(snapshot.panel, true, 'selection panel was not shown');
+      assert.match(snapshot.panelText, /Канберра/);
+      assert.match(snapshot.panelText, /Столица Австралии/);
+      assert.match(snapshot.panelText, /Ответ на выделенный текст/);
+      assert.equal(snapshot.highlightCount, 0);
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('panel-only injection does not break the later page analysis', async () => {
+    const page = await openPage(`${baseUrl}/radio-labels.html`);
+    try {
+      await setStub({ answer: 'Волга', confidence: 0.9 });
+      const selection = await swEval(`self.__miniAiRunSelection(${page.tabId}, 'Какая река длиннее?')`);
+      assert.equal(selection.status, 'answered', JSON.stringify(selection));
+      const result = await runAnalysis(page.tabId, { force: true });
+      assert.equal(result.status, 'highlighted', JSON.stringify(result));
+      assert.equal((await pageSnapshot(page)).highlightCount, 1);
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('context menu entries are registered', async () => {
+    const ids = await swEval(`(async () => { await self.__miniAiSyncMenus(); return self.__miniAiGetMenuIds(); })()`);
+    assert.ok(ids.includes('mini-ai-selection'), `selection menu missing: ${JSON.stringify(ids)}`);
+    assert.ok(ids.includes('mini-ai-page'), `page menu missing: ${JSON.stringify(ids)}`);
+  });
+
+  await check('open tasks can be disabled in settings', async () => {
+    const page = await openPage(`${baseUrl}/open-tasks.html`);
+    const setOpenTasks = (enabled) =>
+      swEval(`(async () => {
+        const key = 'mini_ai_settings_v2';
+        const data = await chrome.storage.local.get(key);
+        const settings = data[key];
+        settings.openTasks = ${enabled ? 'true' : 'false'};
+        await chrome.storage.local.set({ [key]: settings });
+        return 'ok';
+      })()`);
+    try {
+      await setStub({});
+      await setOpenTasks(false);
+      const result = await runAnalysis(page.tabId, { force: true });
+      assert.equal(result.status, 'not_found', JSON.stringify(result));
+      const snapshot = await pageSnapshot(page);
+      assert.equal(snapshot.panel, false);
+      assert.equal(await swEval('self.__stub.calls'), 0, 'no request expected when open tasks are disabled');
+    } finally {
+      await setOpenTasks(true);
       await closePage(page);
     }
   });
@@ -671,6 +1009,48 @@ async function main() {
     }
   });
 
+  await check('click again removes the answer panel', async () => {
+    const page = await openPage(`${baseUrl}/open-tasks.html`);
+    try {
+      await setStub({ confidence: 0.9 });
+      const first = await runAnalysis(page.tabId);
+      assert.equal(first.status, 'answered', JSON.stringify(first));
+      assert.equal((await pageSnapshot(page)).panel, true);
+      const second = await runAnalysis(page.tabId);
+      assert.equal(second.status, 'cleared', JSON.stringify(second));
+      const snapshot = await pageSnapshot(page);
+      assert.equal(snapshot.panel, false, 'answer panel was not removed');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('free provider works without an API key', async () => {
+    const page = await openPage(`${baseUrl}/radio-labels.html`);
+    const setProvider = (provider, apiKey) =>
+      swEval(`(async () => {
+        const key = 'mini_ai_settings_v2';
+        const data = await chrome.storage.local.get(key);
+        const settings = data[key];
+        settings.provider = ${JSON.stringify(provider)};
+        settings.apiKey = ${JSON.stringify(apiKey)};
+        await chrome.storage.local.set({ [key]: settings });
+        return 'ok';
+      })()`);
+    try {
+      await setStub({ answer: 'Волга', confidence: 0.9 });
+      await setProvider('pollinations', '');
+      const result = await runAnalysis(page.tabId, { force: true });
+      assert.equal(result.status, 'highlighted', JSON.stringify(result));
+      const lastUrl = await swEval('self.__stub.lastUrl');
+      assert.match(lastUrl, /text\.pollinations\.ai/, `unexpected provider URL: ${lastUrl}`);
+      assert.equal((await pageSnapshot(page)).highlightCount, 1);
+    } finally {
+      await setProvider('deepseek', 'test-key');
+      await closePage(page);
+    }
+  });
+
   await check('identical question is answered from cache (no duplicate request)', async () => {
     const page = await openPage(`${baseUrl}/radio-labels.html`);
     try {
@@ -711,12 +1091,18 @@ async function main() {
         `({ title: document.querySelector('h1')?.textContent || '', model: document.getElementById('model')?.value,
             provider: document.getElementById('provider')?.value,
             key: document.getElementById('apiKey')?.value,
+            openTasks: document.getElementById('openTasks')?.checked,
+            contextMenu: document.getElementById('contextMenu')?.checked,
+            codeLanguage: document.getElementById('codeLanguage')?.value,
             version: document.getElementById('buildVersion')?.textContent || '' })`
       );
       assert.equal(info.title, 'Mini AI');
       assert.equal(info.provider, 'deepseek');
       assert.equal(info.key, 'test-key');
-      assert.match(info.version, /^v2\./);
+      assert.equal(info.openTasks, true);
+      assert.equal(info.contextMenu, true);
+      assert.equal(info.codeLanguage, 'java');
+      assert.match(info.version, /^v2\.5\./);
       assert.deepEqual(page.consoleErrors, []);
     } finally {
       await closePage(page);

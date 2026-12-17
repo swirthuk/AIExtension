@@ -20,6 +20,7 @@ export async function requestPollinations(settings, messages, { signal } = {}) {
         model: 'openai',
         messages,
         temperature: Math.max(0, Math.min(2, Number(settings.temperature ?? 0.2))),
+        max_tokens: Math.max(64, Math.min(4096, Number(settings.maxTokens ?? 512))),
         stream: false
       }),
       signal

@@ -3,7 +3,19 @@
  * strict option matching, for one or several questions at once.
  */
 
-import { MiniAiError, buildMessages, parseAnswer, parseAnswers } from './prompt.js';
+import {
+  MiniAiError,
+  buildMessages,
+  buildOpenMessages,
+  buildSelectionMessages,
+  codeLanguageMismatch,
+  isCodingTask,
+  parseAnswer,
+  parseAnswers,
+  parseOpenAnswers,
+  parseSelectionAnswer,
+  preferredCodeLanguage
+} from './prompt.js';
 import { resolveAnswer } from './match.js';
 import { requestDeepSeek } from './deepseek.js';
 import { requestPollinations } from './pollinations.js';
@@ -37,6 +49,43 @@ async function callProvider(settings, messages, timeoutMs) {
   } finally {
     clearTimeout(timer);
   }
+}
+
+/** One provider call with a single retry for network/5xx failures. */
+async function callWithRetry(callSettings, messages, timeoutMs) {
+  let raw;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      raw = await callProvider(callSettings, messages, timeoutMs);
+      break;
+    } catch (error) {
+      if (attempt === 0 && isRetryable(error)) {
+        await delay(RETRY_DELAY_MS);
+        continue;
+      }
+      throw error;
+    }
+  }
+  return raw;
+}
+
+/** Re-ask once when the model ignored the selected programming language. */
+function withLanguageReminder(messages, language) {
+  const note =
+    `\n\nВАЖНО: предыдущий ответ был не на языке ${language}. ` +
+    `Перепиши ответ и весь код — строго на языке ${language}, без другого языка.`;
+  return messages.map((message, index) =>
+    index === 0 ? { ...message, content: `${message.content}${note}` } : message
+  );
+}
+
+function needsLanguageRetry(parsed, task, settings) {
+  return Boolean(
+    parsed?.answer &&
+      isCodingTask(task) &&
+      preferredCodeLanguage(settings) &&
+      codeLanguageMismatch(parsed.answer, settings)
+  );
 }
 
 /**
@@ -114,19 +163,7 @@ export async function requestAnswers(settings, questions) {
   const estimatedTokens = Math.min(4096, Math.max(Number(settings.maxTokens) || 512, 200 + list.length * 110));
   const callSettings = { ...settings, maxTokens: estimatedTokens };
 
-  let raw;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      raw = await callProvider(callSettings, messages, timeoutMs);
-      break;
-    } catch (error) {
-      if (attempt === 0 && isRetryable(error)) {
-        await delay(RETRY_DELAY_MS);
-        continue;
-      }
-      throw error;
-    }
-  }
+  const raw = await callWithRetry(callSettings, messages, timeoutMs);
 
   const parsedList = parseAnswers(
     raw,
@@ -161,6 +198,103 @@ export async function requestAnswers(settings, questions) {
       };
     }
   });
+}
+
+/**
+ * Ask the model about open-ended tasks (no answer options to match against).
+ *
+ * @param {object} settings
+ * @param {Array<{question:string}>} tasks 1..8 tasks
+ * @returns {Promise<Array<{ok:boolean, answer?:string, explanation?:string, confidence?:number,
+ *   code?:string, message?:string}>>}
+ */
+export async function requestOpenAnswers(settings, tasks) {
+  if (!Array.isArray(tasks) || !tasks.length || tasks.length > MAX_QUESTIONS_PER_REQUEST) {
+    throw new MiniAiError('too_many_questions', `За один запрос можно спросить не более ${MAX_QUESTIONS_PER_REQUEST} заданий.`);
+  }
+  const list = tasks.map((task) => ({ question: String(typeof task === 'string' ? task : task?.question || '') }));
+  if (list.some((task) => !task.question.trim())) {
+    throw new MiniAiError('no_answer', 'Пустое задание.');
+  }
+
+  const messages = buildOpenMessages(settings, list);
+  const hasCoding = list.some((task) => isCodingTask(task.question));
+  const baseTimeout = Math.max(5000, Math.min(120000, Number(settings.timeoutMs) || 30000));
+  // Writing a full program takes longer than a one-word answer.
+  const timeoutMs = hasCoding ? Math.max(baseTimeout, 60000) : baseTimeout;
+  const estimatedTokens = Math.min(
+    4096,
+    Math.max(Number(settings.maxTokens) || 512, 400 + list.length * 180, hasCoding ? 3000 : 0)
+  );
+  const callSettings = { ...settings, maxTokens: estimatedTokens };
+
+  const raw = await callWithRetry(callSettings, messages, timeoutMs);
+  let parsedList = parseOpenAnswers(raw, list.length);
+
+  // Some models still answer in C++/Python from training bias. When the user
+  // picked a concrete language, re-ask once with an explicit correction.
+  const language = preferredCodeLanguage(settings);
+  if (language && parsedList.some((parsed, index) => needsLanguageRetry(parsed, list[index].question, settings))) {
+    try {
+      const retryRaw = await callWithRetry(
+        callSettings,
+        withLanguageReminder(messages, language),
+        timeoutMs
+      );
+      const retried = parseOpenAnswers(retryRaw, list.length);
+      if (retried.some((parsed) => parsed?.answer)) parsedList = retried;
+    } catch {
+      // Keep the first answer: a failed correction must not lose a valid reply.
+    }
+  }
+
+  return parsedList.map((parsed) => {
+    if (!parsed) {
+      return { ok: false, code: 'no_answer', message: 'Модель не смогла ответить на задание.' };
+    }
+    return {
+      ok: true,
+      answer: parsed.answer,
+      explanation: parsed.explanation,
+      confidence: parsed.confidence
+    };
+  });
+}
+
+/**
+ * Answer an arbitrary selected text fragment (context-menu action).
+ *
+ * @param {object} settings
+ * @param {string} text selected page text
+ * @returns {Promise<{answer:string, explanation:string, confidence:number}>}
+ */
+export async function requestSelectionAnswer(settings, text) {
+  const trimmed = String(text || '').trim();
+  if (!trimmed) throw new MiniAiError('no_selection', 'Не выделен текст.');
+  const messages = buildSelectionMessages(settings, trimmed);
+  const hasCoding = isCodingTask(trimmed);
+  const baseTimeout = Math.max(5000, Math.min(120000, Number(settings.timeoutMs) || 30000));
+  const timeoutMs = hasCoding ? Math.max(baseTimeout, 60000) : baseTimeout;
+  const estimatedTokens = Math.min(4096, Math.max(Number(settings.maxTokens) || 512, hasCoding ? 3000 : 900));
+  const callSettings = { ...settings, maxTokens: estimatedTokens };
+
+  const raw = await callWithRetry(callSettings, messages, timeoutMs);
+  let parsed = parseSelectionAnswer(raw);
+  const language = preferredCodeLanguage(settings);
+  if (hasCoding && language && codeLanguageMismatch(parsed.answer, settings)) {
+    try {
+      const retryRaw = await callWithRetry(
+        callSettings,
+        withLanguageReminder(messages, language),
+        timeoutMs
+      );
+      const retried = parseSelectionAnswer(retryRaw);
+      if (retried.answer) parsed = retried;
+    } catch {
+      // Keep the first answer: a failed correction must not lose a valid reply.
+    }
+  }
+  return parsed;
 }
 
 /** Cheap connectivity probe for the options page. */

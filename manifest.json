@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Mini AI — ответы на вопросы страницы",
-  "version": "2.3.0",
-  "description": "Один клик по иконке: находит вопросы и варианты ответа на странице, спрашивает DeepSeek и мягко подсвечивает верные варианты.",
+  "version": "2.5.2",
+  "description": "Один клик по иконке: находит задания на странице, решает тесты, пишет код (Java по умолчанию) и вставляет ответ в поле. Выделите текст и нажмите ПКМ, чтобы найти ответ.",
   "minimum_chrome_version": "116",
   "action": {
     "default_title": "Mini AI — проанализировать вопрос на странице",
@@ -30,7 +30,8 @@
   "permissions": [
     "activeTab",
     "scripting",
-    "storage"
+    "storage",
+    "contextMenus"
   ],
   "host_permissions": [
     "https://api.deepseek.com/*",

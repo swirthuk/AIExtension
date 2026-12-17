@@ -11,6 +11,9 @@ const modelChoices = document.getElementById('modelChoices');
 const baseUrlInput = document.getElementById('baseUrl');
 const thinkingInput = document.getElementById('thinking');
 const visionFallbackInput = document.getElementById('visionFallback');
+const openTasksInput = document.getElementById('openTasks');
+const contextMenuInput = document.getElementById('contextMenu');
+const codeLanguageSelect = document.getElementById('codeLanguage');
 const temperatureInput = document.getElementById('temperature');
 const temperatureValue = document.getElementById('temperatureValue');
 const maxTokensInput = document.getElementById('maxTokens');
@@ -52,6 +55,9 @@ function readForm() {
     baseUrl: baseUrlInput.value.trim(),
     thinking: thinkingInput.checked,
     visionFallback: visionFallbackInput.checked,
+    openTasks: openTasksInput.checked,
+    contextMenu: contextMenuInput.checked,
+    codeLanguage: codeLanguageSelect.value,
     temperature: Number(temperatureInput.value),
     maxTokens: Number(maxTokensInput.value),
     timeoutMs: Math.round(Number(timeoutInput.value) * 1000),
@@ -67,6 +73,9 @@ function fillForm(settings) {
   baseUrlInput.value = settings.baseUrl;
   thinkingInput.checked = settings.thinking;
   visionFallbackInput.checked = settings.visionFallback;
+  openTasksInput.checked = settings.openTasks !== false;
+  contextMenuInput.checked = settings.contextMenu !== false;
+  codeLanguageSelect.value = settings.codeLanguage || 'java';
   temperatureInput.value = String(settings.temperature);
   temperatureValue.textContent = String(settings.temperature);
   maxTokensInput.value = String(settings.maxTokens);

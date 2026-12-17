@@ -6,22 +6,33 @@
  * A second click on the same page removes the highlight.
  */
 
-import { requestAnswers } from './api/index.js';
+import { requestAnswers, requestOpenAnswers, requestSelectionAnswer } from './api/index.js';
 import { canUseVision, requestVisionAnswers } from './api/vision.js';
-import { MiniAiError } from './api/prompt.js';
-import { getSettings } from './lib/settings.js';
+import {
+  MiniAiError,
+  codeLanguageMismatch,
+  isCodingTask,
+  preferredCodeLanguage
+} from './api/prompt.js';
+import { STORAGE_KEY, getSettings } from './lib/settings.js';
 
 const ANALYSIS_WAIT_MS = 4000;
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 40;
 const HIGHLIGHT_MIN_CONFIDENCE = 0.3;
-const MAX_QUESTIONS = 15;
+const MAX_TASKS = 15;
 // The API returns strict JSON; 15 answers in one object risk truncation and are
 // harder for the model to keep straight, so questions are sent in two chunks.
 const REQUEST_CHUNK_SIZE = 8;
-const DEFAULT_TITLE = 'Mini AI — проанализировать вопросы на странице';
+const SELECTION_MAX_LENGTH = 4000;
+const DEFAULT_TITLE = 'Mini AI — проанализировать задания на странице';
+const MENU_SELECTION = 'mini-ai-selection';
+const MENU_PAGE = 'mini-ai-page';
+const MENU_SETTINGS = 'mini-ai-settings';
 
 const jobs = new Map();
+const selectionJobs = new Map();
+let menuIds = [];
 
 // ---------------------------------------------------------------------------
 // Action badge
@@ -118,6 +129,42 @@ async function clearFrames(tabId) {
   }
 }
 
+/** Inject only content.js into the main frame (the panel needs no extractor). */
+async function injectPanel(tabId) {
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      files: ['content.js'],
+      injectImmediately: true
+    });
+  } catch {
+    /* the tab may be unsupported; the caller turns this into a friendly error */
+  }
+}
+
+async function applyOpenAnswers(tabId, frameId, items) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId, frameIds: [frameId] },
+    func: (data) =>
+      globalThis.__miniAI ? globalThis.__miniAI.applyOpenAnswers(data) : { ok: false, applied: [], failed: [] },
+    args: [items]
+  });
+  return results[0]?.result || { ok: false, applied: [], failed: [] };
+}
+
+async function showPanel(tabId, payload) {
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId, frameIds: [0] },
+      func: (data) => (globalThis.__miniAI ? globalThis.__miniAI.showPanel(data) : null),
+      args: [payload]
+    });
+    return results[0]?.result || null;
+  } catch {
+    return null;
+  }
+}
+
 async function notifyFrame(tabId, message, frameId = 0) {
   try {
     await chrome.scripting.executeScript({
@@ -144,6 +191,19 @@ async function readCache(hash, optionTexts) {
     // Guard against a hash collision highlighting an option from another page.
     if (entry.options.length !== optionTexts.length) return null;
     if (entry.options.some((text, index) => text !== optionTexts[index])) return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+async function readOpenCache(hash) {
+  try {
+    const key = `cache:${hash}`;
+    const data = await chrome.storage.session.get(key);
+    const entry = data[key];
+    if (!entry || entry.kind !== 'open' || typeof entry.answer !== 'string' || !entry.answer) return null;
+    if (Date.now() - entry.ts > CACHE_TTL_MS) return null;
     return entry;
   } catch {
     return null;
@@ -192,12 +252,16 @@ async function runVisionFallback(tabId, settings) {
   const answers = await requestVisionAnswers(settings, image);
   if (!answers.length) throw new MiniAiError('no_answer', 'На скриншоте не удалось прочитать вопросы.');
 
-  const summary = answers
-    .slice(0, 4)
-    .map((answer, index) => `${index + 1}) ${answer.answer}`)
-    .join('; ');
-  const tail = answers.length > 4 ? `; ещё ${answers.length - 4}` : '';
-  await notifyFrame(tabId, `Текст на странице — изображение. Ответы: ${summary}${tail}`.slice(0, 320));
+  await showPanel(tabId, {
+    title: 'Текст на странице — изображение',
+    subtitle: 'Ответы распознаны по скриншоту',
+    items: answers.map((answer) => ({
+      question: answer.question || '',
+      answer: answer.answer,
+      explanation: answer.explanation,
+      confidence: answer.confidence
+    }))
+  });
   await setBadge(tabId, 'result', `Mini AI: прочитано со скриншота, ответов: ${answers.length}`);
 
   return { status: 'vision', total: answers.length, answers };
@@ -219,11 +283,12 @@ function friendlyMessage(error) {
       timeout: 'ИИ не ответил вовремя. Попробуйте ещё раз.',
       invalid_json: 'Модель вернула некорректный JSON. Попробуйте ещё раз.',
       empty_response: 'Модель вернула пустой ответ. Попробуйте ещё раз.',
-      no_answer: 'Модель не смогла выбрать вариант ответа.',
+      no_answer: 'Модель не смогла ответить на задание.',
       answer_not_matched: 'Выбранный моделью вариант не найден на странице.',
       ambiguous_answer: 'Ответ неоднозначен — подсветка отключена.',
       no_options: 'Не удалось найти варианты ответа на странице.',
-      bad_request: 'DeepSeek отклонил запрос. Проверьте модель в настройках.'
+      no_selection: 'Не выделен текст. Выделите задание и повторите.',
+      bad_request: 'DeepSeek отклонил запрос. Проверьте модель в настройках.',
     };
     return table[error.code] || error.message || 'Не удалось получить ответ.';
   }
@@ -247,10 +312,10 @@ async function runForTab(tab, { force = false } = {}) {
 
   let keepAlive = null;
   try {
-    // Second click on an already highlighted page removes the highlight.
+    // Second click on an already annotated page removes highlights and the panel.
     if (!force) {
       const states = await readFrameStates(tabId);
-      if (states.some((entry) => Number(entry.applied) > 0)) {
+      if (states.some((entry) => Number(entry.applied) > 0 || entry.panel)) {
         await clearFrames(tabId);
         await setBadge(tabId, 'idle');
         return { status: 'cleared' };
@@ -284,32 +349,79 @@ async function runForTab(tab, { force = false } = {}) {
         }
       }
 
-      const message = 'Не удалось найти вопрос и варианты ответа на странице.';
+      const message = 'Не удалось найти задания на странице.';
       await setBadge(tabId, 'error', `Mini AI: ${message}`);
       await notifyFrame(tabId, message);
       return { status: 'not_found' };
     }
 
     const { frameId, result } = found[0];
-    const groups = result.groups.slice(0, MAX_QUESTIONS);
+    const groups = result.groups.slice(0, MAX_TASKS);
+    const openEnabled = settings.openTasks !== false;
+    const choiceGroups = groups.filter((group) => Array.isArray(group.options) && group.options.length >= 2);
+    const openGroups = openEnabled
+      ? groups.filter((group) => !Array.isArray(group.options) || group.options.length === 0)
+      : [];
 
-    // Serve what is already cached; ask the model only about new questions.
+    if (!choiceGroups.length && !openGroups.length) {
+      const message = 'Не удалось найти задания на странице.';
+      await setBadge(tabId, 'error', `Mini AI: ${message}`);
+      await notifyFrame(tabId, message);
+      return { status: 'not_found' };
+    }
+
+    const failures = [];
+    const startKeepAlive = () => {
+      if (keepAlive) return;
+      keepAlive = setInterval(() => {
+        chrome.runtime.getPlatformInfo().catch(() => {});
+      }, 20000);
+    };
+
+    // Serve what is already cached; ask the model only about new tasks.
     const answers = [];
     const pending = [];
-    for (const group of groups) {
+    for (const group of choiceGroups) {
       const optionTexts = group.options.map((option) => option.text);
       const cached = await readCache(group.hash, optionTexts);
       if (cached) answers.push({ group, optionTexts, answer: cached, cached: true });
       else pending.push({ group, optionTexts });
     }
 
-    const failures = [];
-    if (pending.length) {
-      await setBadge(tabId, 'asking');
-      keepAlive = setInterval(() => {
-        chrome.runtime.getPlatformInfo().catch(() => {});
-      }, 20000);
+    const openAnswers = [];
+    const openPending = [];
+    for (const group of openGroups) {
+      const cached = await readOpenCache(group.hash);
+      // A cached code answer in another language must not block the selected
+      // language (e.g. Python saved before the user switched to Java).
+      const cachedLanguageOk =
+        !cached ||
+        !preferredCodeLanguage(settings) ||
+        !isCodingTask(group.question) ||
+        !codeLanguageMismatch(cached.answer, settings);
+      if (cached && cachedLanguageOk) {
+        openAnswers.push({
+          group,
+          answer: {
+            answer: cached.answer,
+            explanation: cached.explanation,
+            confidence: cached.confidence,
+            code: cached.code != null ? Boolean(cached.code) : isCodingTask(group.question)
+          },
+          cached: true
+        });
+      } else {
+        openPending.push({ group });
+      }
+    }
 
+    if (pending.length || openPending.length) {
+      await setBadge(tabId, 'asking');
+      startKeepAlive();
+    }
+
+    const askChoice = async () => {
+      if (!pending.length) return;
       const chunks = [];
       for (let index = 0; index < pending.length; index += REQUEST_CHUNK_SIZE) {
         chunks.push(pending.slice(index, index + REQUEST_CHUNK_SIZE));
@@ -351,7 +463,66 @@ async function runForTab(tab, { force = false } = {}) {
         });
       });
       await Promise.all(writes);
-    }
+    };
+
+    const askOpen = async () => {
+      if (!openPending.length) return;
+      // Programming tasks produce long answers, so each one is sent alone:
+      // truncation would break the JSON and lose the whole batch.
+      const chunks = [];
+      let batch = [];
+      for (const entry of openPending) {
+        if (isCodingTask(entry.group.question)) {
+          if (batch.length) {
+            chunks.push(batch);
+            batch = [];
+          }
+          chunks.push([entry]);
+          continue;
+        }
+        batch.push(entry);
+        if (batch.length >= REQUEST_CHUNK_SIZE) {
+          chunks.push(batch);
+          batch = [];
+        }
+      }
+      if (batch.length) chunks.push(batch);
+
+      const settled = await Promise.allSettled(
+        chunks.map((chunk) => requestOpenAnswers(settings, chunk.map((entry) => ({ question: entry.group.question }))))
+      );
+
+      const writes = [];
+      settled.forEach((outcome, chunkIndex) => {
+        const chunk = chunks[chunkIndex];
+        if (outcome.status === 'rejected') {
+          const error = outcome.reason;
+          failures.push({ hash: chunk[0].group.hash, code: error?.code || 'error', message: error?.message });
+          return;
+        }
+        outcome.value.forEach((response, index) => {
+          const entry = chunk[index];
+          if (!response?.ok) {
+            failures.push({ hash: entry.group.hash, code: response?.code || 'error', message: response?.message });
+            return;
+          }
+          const answer = {
+            kind: 'open',
+            answer: response.answer,
+            explanation: response.explanation,
+            confidence: response.confidence,
+            code: isCodingTask(entry.group.question),
+            provider: settings.provider
+          };
+          openAnswers.push({ group: entry.group, answer, cached: false });
+          writes.push(writeCache(entry.group.hash, answer));
+        });
+      });
+      await Promise.all(writes);
+    };
+
+    // Choice questions and open tasks are independent: ask both in parallel.
+    await Promise.all([askChoice(), askOpen()]);
 
     const highlights = [];
     const skipped = [];
@@ -375,7 +546,42 @@ async function runForTab(tab, { force = false } = {}) {
       });
     }
 
-    if (!highlights.length) {
+    let applied = null;
+    if (highlights.length) {
+      applied = await applyHighlights(
+        tabId,
+        frameId,
+        highlights.map(({ hash, optionIndex, optionText }) => ({ hash, optionIndex, optionText }))
+      );
+    }
+
+    const openResult = openAnswers.length
+      ? await applyOpenAnswers(
+          tabId,
+          frameId,
+          openAnswers.map(({ group, answer }) => ({
+            hash: group.hash,
+            question: group.question,
+            answer: answer.answer,
+            explanation: answer.explanation,
+            confidence: answer.confidence,
+            code: Boolean(answer.code)
+          }))
+        )
+      : { ok: false, applied: [], failed: [] };
+
+    const highlightedCount = applied?.ok ? applied.applied.length : 0;
+    const answeredCount = openResult.applied?.length || 0;
+
+    if (!highlightedCount && !answeredCount) {
+      if (applied && (!applied.ok || !applied.applied.length)) {
+        const reason = applied.failed[0]?.reason;
+        const message =
+          reason === 'ambiguous' ? 'Ответ неоднозначен — подсветка отключена.' : 'Не удалось подсветить ответ на странице.';
+        await setBadge(tabId, 'error', `Mini AI: ${message}`);
+        await notifyFrame(tabId, message, frameId);
+        return { status: 'highlight_failed', reason };
+      }
       if (!failures.length && skipped.length) {
         const message = 'Модель не уверена в ответе — подсветка отключена.';
         await setBadge(tabId, 'error', `Mini AI: ${message}`);
@@ -389,43 +595,36 @@ async function runForTab(tab, { force = false } = {}) {
       return { status: 'error', code: failure.code, message: friendly };
     }
 
-    const applied = await applyHighlights(
-      tabId,
-      frameId,
-      highlights.map(({ hash, optionIndex, optionText }) => ({ hash, optionIndex, optionText }))
-    );
-    if (!applied.ok || !applied.applied.length) {
-      const reason = applied.failed[0]?.reason;
-      const message = reason === 'ambiguous' ? 'Ответ неоднозначен — подсветка отключена.' : 'Не удалось подсветить ответ на странице.';
-      await setBadge(tabId, 'error', `Mini AI: ${message}`);
-      await notifyFrame(tabId, message, frameId);
-      return { status: 'highlight_failed', reason };
-    }
-
     const total = groups.length;
-    const averageConfidence = Math.round(
-      (highlights.reduce((sum, entry) => sum + Number(entry.confidence || 0), 0) / highlights.length) * 100
-    );
-    const firstExplanation = String(highlights[0].explanation || '').slice(0, 120);
-    const badgeTitle =
-      `Mini AI: ${applied.applied.length} из ${total} · уверенность ${averageConfidence}%` +
-      `${skipped.length ? ` · пропущено ${skipped.length}` : ''}` +
-      `${failures.length ? ` · ошибок ${failures.length}` : ''}` +
-      `${firstExplanation ? ` · ${firstExplanation}` : ''}`;
-    await setBadge(tabId, 'result', badgeTitle);
+    const titleParts = [];
+    if (highlightedCount) {
+      const averageConfidence = Math.round(
+        (highlights.reduce((sum, entry) => sum + Number(entry.confidence || 0), 0) / highlights.length) * 100
+      );
+      titleParts.push(`${highlightedCount} из ${choiceGroups.length} · уверенность ${averageConfidence}%`);
+      const firstExplanation = String(highlights[0].explanation || '').slice(0, 120);
+      if (firstExplanation) titleParts.push(firstExplanation);
+    }
+    if (answeredCount) titleParts.push(`ответов на задания: ${answeredCount}`);
+    if (skipped.length) titleParts.push(`пропущено ${skipped.length}`);
+    if (failures.length) titleParts.push(`ошибок ${failures.length}`);
+    await setBadge(tabId, 'result', `Mini AI: ${titleParts.join(' · ')}`);
 
     return {
-      status: 'highlighted',
-      highlighted: applied.applied.length,
+      status: highlightedCount ? 'highlighted' : 'answered',
+      highlighted: highlightedCount,
+      answered: answeredCount,
       total,
       questions: groups.map((group) => group.question),
-      results: applied.applied,
+      results: applied?.applied || [],
+      openResults: openResult.applied || [],
       skipped,
       failed: [
         ...failures,
-        ...applied.failed.map((entry) => ({ hash: entry.hash, code: entry.reason }))
+        ...(applied?.failed || []).map((entry) => ({ hash: entry.hash, code: entry.reason })),
+        ...(openResult.failed || []).map((entry) => ({ hash: entry.hash, code: entry.reason }))
       ],
-      cached: highlights.every((entry) => entry.cached),
+      cached: [...highlights, ...openAnswers].every((entry) => entry.cached),
       frameId
     };
   } catch (error) {
@@ -439,22 +638,152 @@ async function runForTab(tab, { force = false } = {}) {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Context menu: "find the answer" for selected text
+// ---------------------------------------------------------------------------
+
+async function runSelection(tabId, rawText) {
+  if (tabId == null) return { status: 'no_tab' };
+  const text = String(rawText || '').trim().slice(0, SELECTION_MAX_LENGTH);
+  if (!text) return { status: 'no_selection' };
+  if (selectionJobs.has(tabId)) return { status: 'busy' };
+  selectionJobs.set(tabId, { startedAt: Date.now() });
+
+  let keepAlive = null;
+  try {
+    const settings = await getSettings();
+    if (settings.provider === 'deepseek' && !settings.apiKey.trim()) {
+      const message = 'Укажите API-ключ DeepSeek в настройках или выберите бесплатный режим без ключа.';
+      await setBadge(tabId, 'error', `Mini AI: ${message}`);
+      await injectPanel(tabId);
+      await showPanel(tabId, { title: 'Поиск ответа', error: message });
+      await chrome.runtime.openOptionsPage().catch(() => {});
+      return { status: 'no_api_key' };
+    }
+
+    await setBadge(tabId, 'asking', 'Mini AI: ищу ответ на выделенный текст…');
+    await injectPanel(tabId);
+    const shown = await showPanel(tabId, {
+      title: 'Поиск ответа',
+      subtitle: text.length > 160 ? `${text.slice(0, 160)}…` : text,
+      loading: true
+    });
+    if (!shown) {
+      const message = 'На этой странице расширение работать не может.';
+      await setBadge(tabId, 'error', `Mini AI: ${message}`);
+      return { status: 'error', code: 'unsupported_page', message };
+    }
+
+    keepAlive = setInterval(() => {
+      chrome.runtime.getPlatformInfo().catch(() => {});
+    }, 20000);
+
+    const result = await requestSelectionAnswer(settings, text);
+    const code = isCodingTask(text);
+    await showPanel(tabId, {
+      title: 'Ответ на выделенный текст',
+      subtitle: text.length > 160 ? `${text.slice(0, 160)}…` : text,
+      items: [{ answer: result.answer, explanation: result.explanation, confidence: result.confidence, code }]
+    });
+    await setBadge(tabId, 'result', 'Mini AI: ответ на выделенный текст готов');
+    return { status: 'answered', code, ...result };
+  } catch (error) {
+    const message = friendlyMessage(error);
+    await showPanel(tabId, { title: 'Ответ на выделенный текст', error: message });
+    await setBadge(tabId, 'error', `Mini AI: ${message}`);
+    return { status: 'error', code: error?.code || 'unknown', message };
+  } finally {
+    if (keepAlive) clearInterval(keepAlive);
+    selectionJobs.delete(tabId);
+  }
+}
+
+async function syncContextMenus() {
+  menuIds = [];
+  if (!chrome.contextMenus) return;
+  try {
+    await chrome.contextMenus.removeAll();
+  } catch {
+    /* nothing to remove */
+  }
+
+  let enabled = true;
+  try {
+    enabled = (await getSettings()).contextMenu !== false;
+  } catch {
+    enabled = true;
+  }
+  if (!enabled) return;
+
+  const items = [
+    { id: MENU_SELECTION, title: 'Mini AI: найти ответ', contexts: ['selection'] },
+    { id: MENU_PAGE, title: 'Mini AI: разобрать задания на странице', contexts: ['page', 'frame'] },
+    { id: MENU_SETTINGS, title: 'Настройки Mini AI', contexts: ['action'] }
+  ];
+  for (const item of items) {
+    try {
+      await new Promise((resolve) => {
+        chrome.contextMenus.create(item, () => {
+          // Reading lastError prevents "Unchecked runtime.lastError" noise.
+          void chrome.runtime.lastError;
+          resolve();
+        });
+      });
+      menuIds.push(item.id);
+    } catch {
+      /* duplicate id or unsupported context — skip */
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Event wiring
+// ---------------------------------------------------------------------------
+
 chrome.action.onClicked.addListener((tab) => {
   void runForTab(tab);
   return false;
 });
 
+chrome.contextMenus?.onClicked.addListener((info, tab) => {
+  const tabId = tab?.id;
+  if (tabId == null) return;
+  if (info.menuItemId === MENU_SELECTION) {
+    void runSelection(tabId, info.selectionText || '');
+  } else if (info.menuItemId === MENU_PAGE) {
+    void runForTab(tab, { force: true });
+  } else if (info.menuItemId === MENU_SETTINGS) {
+    void chrome.runtime.openOptionsPage();
+  }
+});
+
 chrome.runtime.onInstalled.addListener((details) => {
+  void syncContextMenus();
   if (details.reason === 'install') {
     // Configuration is mandatory for the DeepSeek provider, so open it once.
     chrome.runtime.openOptionsPage().catch(() => {});
   }
 });
 
-chrome.tabs.onRemoved.addListener((tabId) => {
-  jobs.delete(tabId);
+chrome.runtime.onStartup.addListener(() => {
+  void syncContextMenus();
 });
 
-// Test hook: lets the end-to-end harness drive the exact production flow,
-// because CDP cannot click the browser toolbar icon.
+chrome.storage.onChanged.addListener((changes, areaName) => {
+  if (areaName !== 'local' || !changes[STORAGE_KEY]) return;
+  void syncContextMenus();
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  jobs.delete(tabId);
+  selectionJobs.delete(tabId);
+});
+
+void syncContextMenus();
+
+// Test hooks: let the end-to-end harness drive the exact production flows,
+// because CDP cannot click the browser toolbar icon or open a native menu.
 globalThis.__miniAiRunForTab = runForTab;
+globalThis.__miniAiRunSelection = runSelection;
+globalThis.__miniAiGetMenuIds = () => menuIds.slice();
+globalThis.__miniAiSyncMenus = syncContextMenus;

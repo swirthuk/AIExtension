@@ -3,7 +3,20 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { MiniAiError, buildMessages, extractJsonObject, parseAnswer, parseAnswers } from '../api/prompt.js';
+import {
+  MiniAiError,
+  buildMessages,
+  buildOpenMessages,
+  buildSelectionMessages,
+  codeLanguageMismatch,
+  detectCodeLanguage,
+  extractJsonObject,
+  isCodingTask,
+  parseAnswer,
+  parseAnswers,
+  parseOpenAnswers,
+  parseSelectionAnswer
+} from '../api/prompt.js';
 import { normalizeText, resolveAnswer } from '../api/match.js';
 
 test('normalizeText strips markers, quotes, punctuation and case', () => {
@@ -112,4 +125,134 @@ test('parseAnswers maps a batch by question number and fills gaps', () => {
   const partial = parseAnswers('{"answers":[{"n":1,"answer":"A"}]}', 2);
   assert.equal(partial[0].answer, 'A');
   assert.equal(partial[1], null);
+});
+
+test('buildOpenMessages sends tasks without options and asks for JSON', () => {
+  const messages = buildOpenMessages({}, [{ question: 'Решите уравнение x + 2 = 5' }]);
+  assert.equal(messages.length, 2);
+  assert.match(messages[0].content, /JSON/);
+  assert.match(messages[0].content, /"answers"/);
+  const payload = JSON.parse(messages[1].content.slice(messages[1].content.lastIndexOf('\n\n') + 2));
+  assert.equal(payload.tasks.length, 1);
+  assert.equal(payload.tasks[0].n, 1);
+  assert.match(payload.tasks[0].task, /x \+ 2 = 5/);
+  assert.equal('options' in payload.tasks[0], false, 'open tasks must not carry options');
+});
+
+test('parseOpenAnswers maps answers by number and drops empty ones', () => {
+  const raw = JSON.stringify({
+    answers: [
+      { n: 2, answer: 'Б', explanation: 'second', confidence: 0.7 },
+      { n: 1, answer: 'А', explanation: 'first', confidence: 0.9 },
+      { n: 3, answer: '', confidence: 0 }
+    ]
+  });
+  const parsed = parseOpenAnswers(raw, 3);
+  assert.equal(parsed[0].answer, 'А');
+  assert.equal(parsed[1].explanation, 'second');
+  assert.equal(parsed[2], null);
+});
+
+test('parseOpenAnswers throws on non-JSON and empty payloads', () => {
+  assert.throws(() => parseOpenAnswers('Ответ: 3', 1), (error) => error instanceof MiniAiError && error.code === 'invalid_json');
+  assert.throws(() => parseOpenAnswers('', 1), (error) => error.code === 'empty_response');
+});
+
+test('buildSelectionMessages includes the selected fragment only', () => {
+  const messages = buildSelectionMessages({}, 'Столица Австралии?');
+  assert.match(messages[0].content, /JSON/);
+  assert.match(messages[1].content, /Столица Австралии\?/);
+  assert.doesNotMatch(messages[1].content, /https?:\/\//);
+});
+
+test('isCodingTask recognizes programming tasks and ignores ordinary questions', () => {
+  assert.equal(isCodingTask('Напиши сортировку пузырьком'), true);
+  assert.equal(isCodingTask('Напишите программу на Java'), true);
+  assert.equal(isCodingTask('Write a function that sorts an array'), true);
+  assert.equal(isCodingTask('Реализуй алгоритм бинарного поиска'), true);
+  assert.equal(isCodingTask('Опишите своими словами, чем отличается TCP от UDP.'), false);
+  assert.equal(isCodingTask('Сколько планет в Солнечной системе?'), false);
+  assert.equal(isCodingTask('Найдите область определения функции y = 1/x.'), false);
+  assert.equal(isCodingTask('Напиши сочинение про класс.'), false);
+  assert.equal(isCodingTask('Что такое Python?'), false);
+  assert.equal(isCodingTask('Что такое рекурсия?'), false);
+  assert.equal(isCodingTask('Сортировка пузырьком'), true);
+  assert.equal(isCodingTask('Отсортируйте массив по возрастанию'), true);
+  assert.equal(isCodingTask('Напиши код на Python'), true);
+  assert.equal(isCodingTask(''), false);
+});
+
+test('buildOpenMessages adds Java code rules and default language for code tasks', () => {
+  const messages = buildOpenMessages({}, [{ question: 'Напиши сортировку пузырьком' }]);
+  assert.match(messages[0].content, /ТОЛЬКО на языке Java/);
+  assert.match(messages[0].content, /не меняй язык/);
+  assert.match(messages[0].content, /без markdown-ограждений/);
+  assert.match(messages[0].content, /полный работоспособный код/);
+  assert.match(messages[1].content, /строго на языке Java/);
+
+  const python = buildOpenMessages({ codeLanguage: 'python' }, [{ question: 'Напиши сортировку пузырьком' }]);
+  assert.match(python[0].content, /ТОЛЬКО на языке Python/);
+
+  const auto = buildOpenMessages({ codeLanguage: 'auto' }, [{ question: 'Напиши код' }]);
+  assert.doesNotMatch(auto[0].content, /на языке Java/);
+
+  const plain = buildOpenMessages({}, [{ question: 'Объясните, почему идёт дождь.' }]);
+  assert.doesNotMatch(plain[0].content, /на языке Java/);
+});
+
+test('code language detection catches answers written in another language', () => {
+  assert.equal(detectCodeLanguage('public class A { public static void main(String[] a) {} }'), 'java');
+  assert.equal(detectCodeLanguage('def bubble_sort(arr):\n    return sorted(arr)'), 'python');
+  assert.equal(detectCodeLanguage('#include <iostream>\nint main() { std::cout << 1; }'), 'cpp');
+  assert.equal(detectCodeLanguage('using System;\nConsole.WriteLine(1);'), 'csharp');
+  assert.equal(detectCodeLanguage('console.log("hi");'), 'javascript');
+  assert.equal(detectCodeLanguage('Обычный текстовый ответ.'), null);
+
+  assert.equal(codeLanguageMismatch('def bubble_sort(arr):\n    pass', { codeLanguage: 'java' }), true);
+  assert.equal(codeLanguageMismatch('public class A {}', { codeLanguage: 'java' }), false);
+  assert.equal(codeLanguageMismatch('def bubble_sort(arr):\n    pass', { codeLanguage: 'python' }), false);
+  assert.equal(codeLanguageMismatch('def bubble_sort(arr):\n    pass', { codeLanguage: 'auto' }), false);
+});
+
+test('extractJsonObject keeps fenced code inside the JSON answer string', () => {
+  const raw = JSON.stringify({ answers: [{ n: 1, answer: '```java\nclass A {}\n```', confidence: 0.9 }] });
+  const parsed = extractJsonObject(raw);
+  assert.match(parsed.answers[0].answer, /```java/);
+  assert.match(parsed.answers[0].answer, /class A/);
+});
+
+test('parseOpenAnswers keeps long code answers intact', () => {
+  const code = 'public class BubbleSort {\n' + '    // '.padEnd(30, 'x') + '\n'.repeat(1) + '}';
+  const long = `${code}\n${'// строка\n'.repeat(500)}`;
+  assert.ok(long.length > 4000);
+  const raw = JSON.stringify({ answers: [{ n: 1, answer: long, explanation: 'bubble', confidence: 0.95 }] });
+  const parsed = parseOpenAnswers(raw, 1);
+  assert.equal(parsed[0].answer, long.trim());
+  assert.ok(parsed[0].answer.length > 4000);
+  assert.match(parsed[0].answer, /public class BubbleSort/);
+});
+
+test('buildSelectionMessages adds Java code rules for selected coding tasks', () => {
+  const messages = buildSelectionMessages({}, 'Напиши сортировку пузырьком');
+  assert.match(messages[0].content, /на языке Java/);
+  const plain = buildSelectionMessages({}, 'Столица Австралии?');
+  assert.doesNotMatch(plain[0].content, /на языке Java/);
+});
+
+test('parseSelectionAnswer keeps long code answers intact', () => {
+  const long = `public class A {}\n${'// x\n'.repeat(2000)}`;
+  const parsed = parseSelectionAnswer(JSON.stringify({ answer: long, confidence: 0.9 }));
+  assert.equal(parsed.answer, long.trim());
+  assert.ok(parsed.answer.length > 4000);
+});
+
+test('parseSelectionAnswer accepts JSON and falls back to plain text', () => {
+  const json = parseSelectionAnswer('{"answer":"Канберра","explanation":"Столица Австралии","confidence":1.2}');
+  assert.deepEqual(json, { answer: 'Канберра', explanation: 'Столица Австралии', confidence: 1 });
+
+  const plain = parseSelectionAnswer('Канберра — столица Австралии.');
+  assert.equal(plain.answer, 'Канберра — столица Австралии.');
+  assert.equal(plain.explanation, '');
+
+  assert.throws(() => parseSelectionAnswer('{"answer":""}'), (error) => error.code === 'no_answer');
 });
