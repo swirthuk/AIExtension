@@ -18,6 +18,20 @@ import {
   parseSelectionAnswer
 } from '../api/prompt.js';
 import { normalizeText, resolveAnswer } from '../api/match.js';
+import { GOOGLE_AI_MAX_QUERY_LENGTH, googleAiUrl } from '../lib/google-ai.js';
+
+test('googleAiUrl builds an AI Mode search URL and encodes the selection', () => {
+  const url = googleAiUrl('  Напиши сортировку\nпузырьком  ');
+  assert.match(url, /^https:\/\/www\.google\.com\/search\?q=/);
+  assert.match(url, /&udm=50$/);
+  assert.equal(decodeURIComponent(url.split('q=')[1].split('&')[0]), 'Напиши сортировку пузырьком');
+  assert.equal(googleAiUrl('   '), '');
+  assert.equal(googleAiUrl(null), '');
+
+  const long = googleAiUrl('я'.repeat(GOOGLE_AI_MAX_QUERY_LENGTH + 100));
+  const query = decodeURIComponent(long.split('q=')[1].split('&')[0]);
+  assert.equal(query.length, GOOGLE_AI_MAX_QUERY_LENGTH);
+});
 
 test('normalizeText strips markers, quotes, punctuation and case', () => {
   assert.equal(normalizeText('  «Париж».  '), 'париж');

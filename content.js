@@ -693,6 +693,6 @@
     clear,
     getState,
     notify,
-    version: '2.5.3'
+    version: '2.6.0'
   };
 })();

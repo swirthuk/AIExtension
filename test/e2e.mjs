@@ -906,7 +906,13 @@ async function main() {
   await check('context menu entries are registered', async () => {
     const ids = await swEval(`(async () => { await self.__miniAiSyncMenus(); return self.__miniAiGetMenuIds(); })()`);
     assert.ok(ids.includes('mini-ai-selection'), `selection menu missing: ${JSON.stringify(ids)}`);
+    assert.ok(ids.includes('mini-ai-google-ai'), `Google AI menu missing: ${JSON.stringify(ids)}`);
     assert.ok(ids.includes('mini-ai-page'), `page menu missing: ${JSON.stringify(ids)}`);
+
+    const url = await swEval(`self.__miniAiGoogleAiUrl('Напиши сортировку пузырьком')`);
+    assert.match(url, /^https:\/\/www\.google\.com\/search\?q=/);
+    assert.match(url, /&udm=50$/);
+    assert.match(decodeURIComponent(url), /Напиши сортировку пузырьком/);
   });
 
   await check('open tasks can be disabled in settings', async () => {
@@ -1102,7 +1108,7 @@ async function main() {
       assert.equal(info.openTasks, true);
       assert.equal(info.contextMenu, true);
       assert.equal(info.codeLanguage, 'java');
-      assert.match(info.version, /^v2\.5\./);
+      assert.match(info.version, /^v2\.6\./);
       assert.deepEqual(page.consoleErrors, []);
     } finally {
       await closePage(page);

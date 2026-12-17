@@ -15,6 +15,7 @@ import {
   preferredCodeLanguage
 } from './api/prompt.js';
 import { STORAGE_KEY, getSettings } from './lib/settings.js';
+import { googleAiUrl } from './lib/google-ai.js';
 
 const ANALYSIS_WAIT_MS = 4000;
 const CACHE_TTL_MS = 30 * 60 * 1000;
@@ -27,6 +28,7 @@ const REQUEST_CHUNK_SIZE = 8;
 const SELECTION_MAX_LENGTH = 4000;
 const DEFAULT_TITLE = 'Mini AI — проанализировать задания на странице';
 const MENU_SELECTION = 'mini-ai-selection';
+const MENU_GOOGLE_AI = 'mini-ai-google-ai';
 const MENU_PAGE = 'mini-ai-page';
 const MENU_SETTINGS = 'mini-ai-settings';
 
@@ -717,6 +719,7 @@ async function syncContextMenus() {
 
   const items = [
     { id: MENU_SELECTION, title: 'Mini AI: найти ответ', contexts: ['selection'] },
+    { id: MENU_GOOGLE_AI, title: 'Mini AI: спросить в Google AI', contexts: ['selection'] },
     { id: MENU_PAGE, title: 'Mini AI: разобрать задания на странице', contexts: ['page', 'frame'] },
     { id: MENU_SETTINGS, title: 'Настройки Mini AI', contexts: ['action'] }
   ];
@@ -750,6 +753,9 @@ chrome.contextMenus?.onClicked.addListener((info, tab) => {
   if (tabId == null) return;
   if (info.menuItemId === MENU_SELECTION) {
     void runSelection(tabId, info.selectionText || '');
+  } else if (info.menuItemId === MENU_GOOGLE_AI) {
+    const url = googleAiUrl(info.selectionText || '');
+    if (url) void chrome.tabs.create({ url });
   } else if (info.menuItemId === MENU_PAGE) {
     void runForTab(tab, { force: true });
   } else if (info.menuItemId === MENU_SETTINGS) {
@@ -787,3 +793,4 @@ globalThis.__miniAiRunForTab = runForTab;
 globalThis.__miniAiRunSelection = runSelection;
 globalThis.__miniAiGetMenuIds = () => menuIds.slice();
 globalThis.__miniAiSyncMenus = syncContextMenus;
+globalThis.__miniAiGoogleAiUrl = googleAiUrl;
