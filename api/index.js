@@ -18,6 +18,7 @@ import {
 } from './prompt.js';
 import { resolveAnswer } from './match.js';
 import { requestDeepSeek } from './deepseek.js';
+import { requestGemini } from './gemini.js';
 import { requestPollinations } from './pollinations.js';
 
 const RETRY_DELAY_MS = 900;
@@ -28,7 +29,9 @@ function delay(ms) {
 }
 
 function pickProvider(settings) {
-  return settings?.provider === 'pollinations' ? requestPollinations : requestDeepSeek;
+  if (settings?.provider === 'pollinations') return requestPollinations;
+  if (settings?.provider === 'gemini') return requestGemini;
+  return requestDeepSeek;
 }
 
 function isRetryable(error) {

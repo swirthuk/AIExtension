@@ -10,6 +10,9 @@ const modelInput = document.getElementById('model');
 const modelChoices = document.getElementById('modelChoices');
 const baseUrlInput = document.getElementById('baseUrl');
 const thinkingInput = document.getElementById('thinking');
+const geminiApiKeyInput = document.getElementById('geminiApiKey');
+const geminiModelInput = document.getElementById('geminiModel');
+const toggleGeminiKeyBtn = document.getElementById('toggleGeminiKey');
 const visionFallbackInput = document.getElementById('visionFallback');
 const openTasksInput = document.getElementById('openTasks');
 const contextMenuInput = document.getElementById('contextMenu');
@@ -53,6 +56,8 @@ function readForm() {
     apiKey: apiKeyInput.value.trim(),
     model: modelInput.value.trim(),
     baseUrl: baseUrlInput.value.trim(),
+    geminiApiKey: geminiApiKeyInput.value.trim(),
+    geminiModel: geminiModelInput.value.trim(),
     thinking: thinkingInput.checked,
     visionFallback: visionFallbackInput.checked,
     openTasks: openTasksInput.checked,
@@ -71,6 +76,8 @@ function fillForm(settings) {
   apiKeyInput.value = settings.apiKey;
   modelInput.value = settings.model;
   baseUrlInput.value = settings.baseUrl;
+  geminiApiKeyInput.value = settings.geminiApiKey;
+  geminiModelInput.value = settings.geminiModel;
   thinkingInput.checked = settings.thinking;
   visionFallbackInput.checked = settings.visionFallback;
   openTasksInput.checked = settings.openTasks !== false;
@@ -99,18 +106,34 @@ themeSelect.addEventListener('change', () => {
   document.body.dataset.theme = themeSelect.value;
 });
 
-toggleKeyBtn.addEventListener('click', () => {
-  const hidden = apiKeyInput.type === 'password';
-  apiKeyInput.type = hidden ? 'text' : 'password';
-  toggleKeyBtn.textContent = hidden ? 'Скрыть' : 'Показать';
-});
+function bindKeyToggle(button, input) {
+  button.addEventListener('click', () => {
+    const hidden = input.type === 'password';
+    input.type = hidden ? 'text' : 'password';
+    button.textContent = hidden ? 'Скрыть' : 'Показать';
+  });
+}
+
+bindKeyToggle(toggleKeyBtn, apiKeyInput);
+bindKeyToggle(toggleGeminiKeyBtn, geminiApiKeyInput);
+
+function missingProviderKey(values) {
+  if (values.provider === 'deepseek' && !values.apiKey) {
+    return { input: apiKeyInput, message: 'Укажите API-ключ DeepSeek или выберите публичный сервис.' };
+  }
+  if (values.provider === 'gemini' && !values.geminiApiKey) {
+    return { input: geminiApiKeyInput, message: 'Укажите API-ключ Gemini или выберите публичный сервис.' };
+  }
+  return null;
+}
 
 form.addEventListener('submit', async (event) => {
   event.preventDefault();
   const values = readForm();
-  if (values.provider === 'deepseek' && !values.apiKey) {
-    setStatus('Укажите API-ключ DeepSeek или выберите публичный сервис.', 'error');
-    apiKeyInput.focus();
+  const missing = missingProviderKey(values);
+  if (missing) {
+    setStatus(missing.message, 'error');
+    missing.input.focus();
     return;
   }
   saveBtn.disabled = true;
@@ -126,8 +149,10 @@ form.addEventListener('submit', async (event) => {
 
 testBtn.addEventListener('click', async () => {
   const values = readForm();
-  if (values.provider === 'deepseek' && !values.apiKey) {
-    setStatus('Сначала укажите API-ключ DeepSeek.', 'error');
+  const missing = missingProviderKey(values);
+  if (missing) {
+    setStatus(missing.message, 'error');
+    missing.input.focus();
     return;
   }
   testBtn.disabled = true;

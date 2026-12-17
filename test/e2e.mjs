@@ -213,40 +213,56 @@ async function launchChrome() {
 async function installStub() {
   await swEval(`
     (async () => {
-      self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', vision: null };
+      self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', lastHeaders: null, lastBody: null, vision: null };
       self.fetch = async function (url, init) {
+        const urlText = String(url);
+        const isGemini = urlText.includes('generativelanguage.googleapis.com');
         self.__stub.calls += 1;
-        self.__stub.lastUrl = String(url);
+        self.__stub.lastUrl = urlText;
+        self.__stub.lastHeaders = init.headers || {};
+        let body = {};
         try {
-          const parsedBody = JSON.parse(init.body);
-          self.__stub.lastSystem = parsedBody.messages?.[0]?.content || '';
+          body = JSON.parse(init.body);
         } catch {}
+        self.__stub.lastBody = body;
+        self.__stub.lastSystem = isGemini
+          ? body.systemInstruction?.parts?.[0]?.text || ''
+          : body.messages?.[0]?.content || '';
         if (self.__stub.delay) await new Promise((r) => setTimeout(r, self.__stub.delay));
         const envelope = (content) => new Response(JSON.stringify({ choices: [{ message: { content } }] }), {
           status: 200, headers: { 'content-type': 'application/json' }
         });
+        const reply = (content) => isGemini
+          ? new Response(JSON.stringify({
+              candidates: [{ content: { parts: [{ text: content }] }, finishReason: 'STOP' }]
+            }), { status: 200, headers: { 'content-type': 'application/json' } })
+          : envelope(content);
         if (self.__stub.fail || (self.__stub.failFromCall && self.__stub.calls >= self.__stub.failFromCall)) {
           return new Response(JSON.stringify({ error: { message: 'upstream failure' } }), {
             status: 500, headers: { 'content-type': 'application/json' }
           });
         }
         if (Array.isArray(self.__stub.rawSequence) && self.__stub.rawSequence.length) {
-          return envelope(self.__stub.rawSequence.shift());
+          return reply(self.__stub.rawSequence.shift());
         }
-        if (self.__stub.raw !== null) return envelope(self.__stub.raw);
+        if (self.__stub.raw !== null) return reply(self.__stub.raw);
 
         let payload = {};
         try {
-          const body = JSON.parse(init.body);
-          const content = body.messages[1].content;
-          if (Array.isArray(content)) {
-            self.__stub.visionCalls += 1;
-            const image = content.find((part) => part.type === 'image_url');
-            self.__stub.lastImage = image?.image_url?.url || '';
-            const vision = self.__stub.vision || [
-              { n: 1, question: 'Столица Японии?', answer: 'Токио', confidence: 0.9, explanation: 'vision stub' }
-            ];
-            return envelope(JSON.stringify({ answers: vision }));
+          let content;
+          if (isGemini) {
+            content = body.contents?.[0]?.parts?.[0]?.text || '';
+          } else {
+            content = body.messages[1].content;
+            if (Array.isArray(content)) {
+              self.__stub.visionCalls += 1;
+              const image = content.find((part) => part.type === 'image_url');
+              self.__stub.lastImage = image?.image_url?.url || '';
+              const vision = self.__stub.vision || [
+                { n: 1, question: 'Столица Японии?', answer: 'Токио', confidence: 0.9, explanation: 'vision stub' }
+              ];
+              return reply(JSON.stringify({ answers: vision }));
+            }
           }
           try {
             payload = JSON.parse(content);
@@ -256,7 +272,7 @@ async function installStub() {
         } catch {}
 
         if (payload.text !== undefined) {
-          return envelope(JSON.stringify({
+          return reply(JSON.stringify({
             answer: self.__stub.answer || 'Ответ на выделение',
             explanation: self.__stub.selectionExplanation || 'проверка',
             confidence: self.__stub.confidence
@@ -272,7 +288,7 @@ async function installStub() {
             }
             return { n: task.n, answer, confidence: self.__stub.confidence, explanation: 'проверка' };
           });
-          return envelope(JSON.stringify({ answers: openAnswers }));
+          return reply(JSON.stringify({ answers: openAnswers }));
         }
 
         const answers = (payload.questions || []).map((question) => {
@@ -283,12 +299,13 @@ async function installStub() {
           }
           return { n: question.n, answer, confidence: self.__stub.confidence, explanation: 'проверка' };
         });
-        return envelope(JSON.stringify({ answers }));
+        return reply(JSON.stringify({ answers }));
       };
       await chrome.storage.local.set({
         mini_ai_settings_v2: {
           provider: 'deepseek', apiKey: 'test-key', model: 'deepseek-flash',
-          baseUrl: 'https://api.deepseek.com', temperature: 0.2, maxTokens: 512,
+          baseUrl: 'https://api.deepseek.com', geminiApiKey: '', geminiModel: 'gemini-2.5-flash',
+          temperature: 0.2, maxTokens: 512,
           thinking: false, visionFallback: false, timeoutMs: 15000, theme: 'graphite', extraInstruction: ''
         }
       });
@@ -299,7 +316,7 @@ async function installStub() {
 
 async function setStub(patch) {
   await swEval(`(async () => {
-    self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', vision: null };
+    self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', lastHeaders: null, lastBody: null, vision: null };
     Object.assign(self.__stub, ${JSON.stringify(patch)});
     await chrome.storage.session.clear();
     return 'ok';
@@ -1057,6 +1074,45 @@ async function main() {
     }
   });
 
+  await check('Gemini provider works with its own API key', async () => {
+    const page = await openPage(`${baseUrl}/radio-labels.html`);
+    const setGemini = (enabled) =>
+      swEval(`(async () => {
+        const key = 'mini_ai_settings_v2';
+        const data = await chrome.storage.local.get(key);
+        const settings = data[key];
+        settings.provider = ${enabled ? "'gemini'" : "'deepseek'"};
+        settings.apiKey = 'test-key';
+        settings.geminiApiKey = ${enabled ? "'gemini-test-key'" : "''"};
+        settings.geminiModel = 'gemini-2.5-flash';
+        await chrome.storage.local.set({ [key]: settings });
+        return 'ok';
+      })()`);
+    try {
+      await setStub({ answer: 'Волга', confidence: 0.9 });
+      await setGemini(true);
+      const result = await runAnalysis(page.tabId, { force: true });
+      assert.equal(result.status, 'highlighted', JSON.stringify(result));
+      assert.equal((await pageSnapshot(page)).highlightCount, 1);
+
+      const info = await swEval(`({
+        url: self.__stub.lastUrl,
+        headers: self.__stub.lastHeaders,
+        body: self.__stub.lastBody
+      })`);
+      assert.match(info.url, /generativelanguage\.googleapis\.com\/v1beta\/models\/gemini-2\.5-flash:generateContent/);
+      assert.equal(info.headers['x-goog-api-key'], 'gemini-test-key');
+      assert.equal(info.headers.Authorization, undefined);
+      assert.equal(info.body.generationConfig.responseMimeType, 'application/json');
+      assert.equal(info.body.generationConfig.maxOutputTokens, 512);
+      assert.ok(Array.isArray(info.body.contents) && info.body.contents.length === 1);
+      assert.match(info.body.systemInstruction.parts[0].text, /JSON-объектом/);
+    } finally {
+      await setGemini(false);
+      await closePage(page);
+    }
+  });
+
   await check('identical question is answered from cache (no duplicate request)', async () => {
     const page = await openPage(`${baseUrl}/radio-labels.html`);
     try {
@@ -1097,6 +1153,8 @@ async function main() {
         `({ title: document.querySelector('h1')?.textContent || '', model: document.getElementById('model')?.value,
             provider: document.getElementById('provider')?.value,
             key: document.getElementById('apiKey')?.value,
+            geminiOption: Boolean(document.querySelector('#provider option[value="gemini"]')),
+            geminiModel: document.getElementById('geminiModel')?.value,
             openTasks: document.getElementById('openTasks')?.checked,
             contextMenu: document.getElementById('contextMenu')?.checked,
             codeLanguage: document.getElementById('codeLanguage')?.value,
@@ -1105,10 +1163,12 @@ async function main() {
       assert.equal(info.title, 'Mini AI');
       assert.equal(info.provider, 'deepseek');
       assert.equal(info.key, 'test-key');
+      assert.equal(info.geminiOption, true);
+      assert.equal(info.geminiModel, 'gemini-2.5-flash');
       assert.equal(info.openTasks, true);
       assert.equal(info.contextMenu, true);
       assert.equal(info.codeLanguage, 'java');
-      assert.match(info.version, /^v2\.6\./);
+      assert.match(info.version, /^v2\.7\./);
       assert.deepEqual(page.consoleErrors, []);
     } finally {
       await closePage(page);
