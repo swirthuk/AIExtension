@@ -305,6 +305,7 @@ async function installStub() {
         mini_ai_settings_v2: {
           provider: 'deepseek', apiKey: 'test-key', model: 'deepseek-flash',
           baseUrl: 'https://api.deepseek.com', geminiApiKey: '', geminiModel: 'gemini-2.5-flash',
+          groqApiKey: '', groqModel: 'llama-3.3-70b-versatile',
           temperature: 0.2, maxTokens: 512,
           thinking: false, visionFallback: false, timeoutMs: 15000, theme: 'graphite', extraInstruction: ''
         }
@@ -1113,6 +1114,46 @@ async function main() {
     }
   });
 
+  await check('Groq provider works with its own API key', async () => {
+    const page = await openPage(`${baseUrl}/radio-labels.html`);
+    const setGroq = (enabled) =>
+      swEval(`(async () => {
+        const key = 'mini_ai_settings_v2';
+        const data = await chrome.storage.local.get(key);
+        const settings = data[key];
+        settings.provider = ${enabled ? "'groq'" : "'deepseek'"};
+        settings.apiKey = 'test-key';
+        settings.groqApiKey = ${enabled ? "'groq-test-key'" : "''"};
+        settings.groqModel = 'llama-3.3-70b-versatile';
+        await chrome.storage.local.set({ [key]: settings });
+        return 'ok';
+      })()`);
+    try {
+      await setStub({ answer: 'Волга', confidence: 0.9 });
+      await setGroq(true);
+      const result = await runAnalysis(page.tabId, { force: true });
+      assert.equal(result.status, 'highlighted', JSON.stringify(result));
+      assert.equal((await pageSnapshot(page)).highlightCount, 1);
+
+      const info = await swEval(`({
+        url: self.__stub.lastUrl,
+        headers: self.__stub.lastHeaders,
+        body: self.__stub.lastBody
+      })`);
+      assert.equal(info.url, 'https://api.groq.com/openai/v1/chat/completions');
+      assert.equal(info.headers.Authorization, 'Bearer groq-test-key');
+      assert.equal(info.headers['x-goog-api-key'], undefined);
+      assert.equal(info.body.model, 'llama-3.3-70b-versatile');
+      assert.deepEqual(info.body.response_format, { type: 'json_object' });
+      assert.equal(info.body.max_tokens, 512);
+      assert.ok(Array.isArray(info.body.messages) && info.body.messages.length === 2);
+      assert.match(info.body.messages[0].content, /JSON/i);
+    } finally {
+      await setGroq(false);
+      await closePage(page);
+    }
+  });
+
   await check('identical question is answered from cache (no duplicate request)', async () => {
     const page = await openPage(`${baseUrl}/radio-labels.html`);
     try {
@@ -1155,6 +1196,8 @@ async function main() {
             key: document.getElementById('apiKey')?.value,
             geminiOption: Boolean(document.querySelector('#provider option[value="gemini"]')),
             geminiModel: document.getElementById('geminiModel')?.value,
+            groqOption: Boolean(document.querySelector('#provider option[value="groq"]')),
+            groqModel: document.getElementById('groqModel')?.value,
             openTasks: document.getElementById('openTasks')?.checked,
             contextMenu: document.getElementById('contextMenu')?.checked,
             codeLanguage: document.getElementById('codeLanguage')?.value,
@@ -1165,10 +1208,12 @@ async function main() {
       assert.equal(info.key, 'test-key');
       assert.equal(info.geminiOption, true);
       assert.equal(info.geminiModel, 'gemini-2.5-flash');
+      assert.equal(info.groqOption, true);
+      assert.equal(info.groqModel, 'llama-3.3-70b-versatile');
       assert.equal(info.openTasks, true);
       assert.equal(info.contextMenu, true);
       assert.equal(info.codeLanguage, 'java');
-      assert.match(info.version, /^v2\.7\./);
+      assert.match(info.version, /^v2\.8\./);
       assert.deepEqual(page.consoleErrors, []);
     } finally {
       await closePage(page);

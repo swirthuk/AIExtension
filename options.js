@@ -13,6 +13,9 @@ const thinkingInput = document.getElementById('thinking');
 const geminiApiKeyInput = document.getElementById('geminiApiKey');
 const geminiModelInput = document.getElementById('geminiModel');
 const toggleGeminiKeyBtn = document.getElementById('toggleGeminiKey');
+const groqApiKeyInput = document.getElementById('groqApiKey');
+const groqModelInput = document.getElementById('groqModel');
+const toggleGroqKeyBtn = document.getElementById('toggleGroqKey');
 const visionFallbackInput = document.getElementById('visionFallback');
 const openTasksInput = document.getElementById('openTasks');
 const contextMenuInput = document.getElementById('contextMenu');
@@ -58,6 +61,8 @@ function readForm() {
     baseUrl: baseUrlInput.value.trim(),
     geminiApiKey: geminiApiKeyInput.value.trim(),
     geminiModel: geminiModelInput.value.trim(),
+    groqApiKey: groqApiKeyInput.value.trim(),
+    groqModel: groqModelInput.value.trim(),
     thinking: thinkingInput.checked,
     visionFallback: visionFallbackInput.checked,
     openTasks: openTasksInput.checked,
@@ -78,6 +83,8 @@ function fillForm(settings) {
   baseUrlInput.value = settings.baseUrl;
   geminiApiKeyInput.value = settings.geminiApiKey;
   geminiModelInput.value = settings.geminiModel;
+  groqApiKeyInput.value = settings.groqApiKey;
+  groqModelInput.value = settings.groqModel;
   thinkingInput.checked = settings.thinking;
   visionFallbackInput.checked = settings.visionFallback;
   openTasksInput.checked = settings.openTasks !== false;
@@ -116,6 +123,7 @@ function bindKeyToggle(button, input) {
 
 bindKeyToggle(toggleKeyBtn, apiKeyInput);
 bindKeyToggle(toggleGeminiKeyBtn, geminiApiKeyInput);
+bindKeyToggle(toggleGroqKeyBtn, groqApiKeyInput);
 
 function missingProviderKey(values) {
   if (values.provider === 'deepseek' && !values.apiKey) {
@@ -123,6 +131,9 @@ function missingProviderKey(values) {
   }
   if (values.provider === 'gemini' && !values.geminiApiKey) {
     return { input: geminiApiKeyInput, message: 'Укажите API-ключ Gemini или выберите публичный сервис.' };
+  }
+  if (values.provider === 'groq' && !values.groqApiKey) {
+    return { input: groqApiKeyInput, message: 'Укажите API-ключ Groq или выберите публичный сервис.' };
   }
   return null;
 }

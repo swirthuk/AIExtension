@@ -19,6 +19,7 @@ import {
 import { resolveAnswer } from './match.js';
 import { requestDeepSeek } from './deepseek.js';
 import { requestGemini } from './gemini.js';
+import { requestGroq } from './groq.js';
 import { requestPollinations } from './pollinations.js';
 
 const RETRY_DELAY_MS = 900;
@@ -31,6 +32,7 @@ function delay(ms) {
 function pickProvider(settings) {
   if (settings?.provider === 'pollinations') return requestPollinations;
   if (settings?.provider === 'gemini') return requestGemini;
+  if (settings?.provider === 'groq') return requestGroq;
   return requestDeepSeek;
 }
 

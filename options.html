@@ -27,12 +27,13 @@
           <select id="provider" name="provider">
             <option value="pollinations">Бесплатно, без ключа (Pollinations)</option>
             <option value="gemini">Google Gemini API (бесплатный тариф по ключу)</option>
+            <option value="groq">Groq API (бесплатный тариф по ключу)</option>
             <option value="deepseek">DeepSeek API (по ключу, надёжнее)</option>
           </select>
           <p class="hint">
             Бесплатный режим без ключа идёт через публичный OpenAI-совместимый сервис и может ограничивать
-            частоту. Gemini API работает по бесплатному ключу из Google AI Studio (с лимитами запросов),
-            DeepSeek API — по платному ключу.
+            частоту. Gemini и Groq работают по бесплатным ключам со своими лимитами запросов, DeepSeek API —
+            по платному ключу.
           </p>
         </div>
 
@@ -83,6 +84,27 @@
           <p class="hint">
             По умолчанию <code>gemini-2.5-flash</code>. Можно вписать имя любой бесплатной модели,
             доступной вашему ключу в Google AI Studio.
+          </p>
+        </div>
+
+        <div class="field" data-when="groq">
+          <label for="groqApiKey">API-ключ Groq</label>
+          <div class="row">
+            <input id="groqApiKey" name="groqApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="gsk_…" />
+            <button id="toggleGroqKey" class="ghost" type="button">Показать</button>
+          </div>
+          <p class="hint">
+            Ключ создаётся в <a href="https://console.groq.com/keys" target="_blank" rel="noopener noreferrer">console.groq.com/keys</a>
+            и хранится только локально в профиле Chrome (<code>chrome.storage.local</code>), без синхронизации.
+          </p>
+        </div>
+
+        <div class="field" data-when="groq">
+          <label for="groqModel">Модель Groq</label>
+          <input id="groqModel" name="groqModel" spellcheck="false" placeholder="llama-3.3-70b-versatile" />
+          <p class="hint">
+            По умолчанию <code>llama-3.3-70b-versatile</code>. Актуальные ID моделей и лимиты бесплатного
+            тарифа смотрите в <a href="https://console.groq.com/docs/models" target="_blank" rel="noopener noreferrer">консоли Groq</a>.
           </p>
         </div>
 
