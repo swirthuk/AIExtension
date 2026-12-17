@@ -167,8 +167,11 @@ testBtn.addEventListener('click', async () => {
     return;
   }
   testBtn.disabled = true;
-  setStatus('Проверяю подключение…');
   try {
+    // Save first: otherwise a successful test uses the form values while page
+    // clicks and the context menu still read the old provider from storage.
+    fillForm(await saveSettings(values));
+    setStatus('Настройки сохранены. Проверяю подключение…');
     const result = await testConnection({ ...values, timeoutMs: Math.min(values.timeoutMs, 30000) });
     const note = result.resolvedIndex === null ? ' (ответ не сопоставлен с вариантом)' : '';
     setStatus(`Подключение работает. Ответ модели: ${result.answer || '—'}${note}`, 'ok');

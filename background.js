@@ -273,14 +273,40 @@ async function runVisionFallback(tabId, settings) {
 // Error messages
 // ---------------------------------------------------------------------------
 
-function friendlyMessage(error) {
+function providerName(settings) {
+  if (settings?.provider === 'groq') return 'Groq';
+  if (settings?.provider === 'gemini') return 'Gemini';
+  if (settings?.provider === 'deepseek') return 'DeepSeek';
+  return 'сервиса ИИ';
+}
+
+function missingProviderKeyMessage(settings) {
+  if (settings?.provider === 'deepseek' && !String(settings.apiKey || '').trim()) {
+    return 'Укажите API-ключ DeepSeek в настройках или выберите бесплатный режим без ключа.';
+  }
+  if (settings?.provider === 'gemini' && !String(settings.geminiApiKey || '').trim()) {
+    return 'Укажите API-ключ Gemini в настройках или выберите другого провайдера.';
+  }
+  if (settings?.provider === 'groq' && !String(settings.groqApiKey || '').trim()) {
+    return 'Укажите API-ключ Groq в настройках или выберите другого провайдера.';
+  }
+  return '';
+}
+
+function friendlyMessage(error, settings) {
   if (error instanceof MiniAiError) {
+    const provider = providerName(settings);
+    // Provider clients already build specific Russian messages (e.g. "Неверный
+    // API-ключ Groq"); keep them instead of replacing them with a generic
+    // DeepSeek-only text.
+    const own = String(error?.message || '').trim();
+    if (own) return own;
     const table = {
-      no_api_key: 'Укажите API-ключ DeepSeek в настройках расширения.',
-      unauthorized: 'Неверный API-ключ DeepSeek.',
+      no_api_key: `Укажите API-ключ ${provider} в настройках расширения.`,
+      unauthorized: `Неверный API-ключ ${provider}.`,
       insufficient_balance: 'На балансе DeepSeek недостаточно средств.',
       rate_limited: 'Слишком много запросов. Повторите через минуту.',
-      server_error: 'Сервер DeepSeek временно недоступен.',
+      server_error: `Сервер ${provider} временно недоступен.`,
       network_error: 'Нет связи с сервисом ИИ. Проверьте интернет.',
       timeout: 'ИИ не ответил вовремя. Попробуйте ещё раз.',
       invalid_json: 'Модель вернула некорректный JSON. Попробуйте ещё раз.',
@@ -290,9 +316,9 @@ function friendlyMessage(error) {
       ambiguous_answer: 'Ответ неоднозначен — подсветка отключена.',
       no_options: 'Не удалось найти варианты ответа на странице.',
       no_selection: 'Не выделен текст. Выделите задание и повторите.',
-      bad_request: 'DeepSeek отклонил запрос. Проверьте модель в настройках.',
+      bad_request: `${provider} отклонил запрос. Проверьте модель в настройках.`,
     };
-    return table[error.code] || error.message || 'Не удалось получить ответ.';
+    return table[error.code] || 'Не удалось получить ответ.';
   }
   const raw = String(error?.message || '');
   if (/Cannot access (contents|a chrome|the contents)|extensions gallery|Missing host permission|The page cannot be scripted/i.test(raw)) {
@@ -313,6 +339,7 @@ async function runForTab(tab, { force = false } = {}) {
   jobs.set(tabId, { startedAt: Date.now() });
 
   let keepAlive = null;
+  let settings = null;
   try {
     // Second click on an already annotated page removes highlights and the panel.
     if (!force) {
@@ -324,12 +351,13 @@ async function runForTab(tab, { force = false } = {}) {
       }
     }
 
-    const settings = await getSettings();
-    if (settings.provider === 'deepseek' && !settings.apiKey.trim()) {
-      await setBadge(tabId, 'error', 'Mini AI: задайте API-ключ DeepSeek в настройках');
-      await notifyFrame(tabId, 'Укажите API-ключ DeepSeek в настройках расширения.');
+    settings = await getSettings();
+    const missingKey = missingProviderKeyMessage(settings);
+    if (missingKey) {
+      await setBadge(tabId, 'error', `Mini AI: ${missingKey}`);
+      await notifyFrame(tabId, missingKey);
       await chrome.runtime.openOptionsPage();
-      return { status: 'no_api_key' };
+      return { status: 'no_api_key', message: missingKey };
     }
 
     await setBadge(tabId, 'reading');
@@ -344,7 +372,7 @@ async function runForTab(tab, { force = false } = {}) {
         try {
           return await runVisionFallback(tabId, settings);
         } catch (error) {
-          const visionMessage = friendlyMessage(error);
+          const visionMessage = friendlyMessage(error, settings);
           await setBadge(tabId, 'error', `Mini AI: ${visionMessage}`);
           await notifyFrame(tabId, visionMessage);
           return { status: 'error', code: error?.code || 'vision_failed', message: visionMessage };
@@ -591,7 +619,7 @@ async function runForTab(tab, { force = false } = {}) {
         return { status: 'low_confidence', confidence: skipped[0].confidence };
       }
       const failure = failures[0] || { code: 'no_answer' };
-      const friendly = friendlyMessage(new MiniAiError(failure.code, failure.message || ''));
+      const friendly = friendlyMessage(new MiniAiError(failure.code, failure.message || ''), settings);
       await setBadge(tabId, 'error', `Mini AI: ${friendly}`);
       await notifyFrame(tabId, friendly, frameId);
       return { status: 'error', code: failure.code, message: friendly };
@@ -630,7 +658,7 @@ async function runForTab(tab, { force = false } = {}) {
       frameId
     };
   } catch (error) {
-    const message = friendlyMessage(error);
+    const message = friendlyMessage(error, settings);
     await setBadge(tabId, 'error', `Mini AI: ${message}`);
     await notifyFrame(tabId, message);
     return { status: 'error', code: error?.code || 'unknown', message };
@@ -652,15 +680,16 @@ async function runSelection(tabId, rawText) {
   selectionJobs.set(tabId, { startedAt: Date.now() });
 
   let keepAlive = null;
+  let settings = null;
   try {
-    const settings = await getSettings();
-    if (settings.provider === 'deepseek' && !settings.apiKey.trim()) {
-      const message = 'Укажите API-ключ DeepSeek в настройках или выберите бесплатный режим без ключа.';
-      await setBadge(tabId, 'error', `Mini AI: ${message}`);
+    settings = await getSettings();
+    const missingKey = missingProviderKeyMessage(settings);
+    if (missingKey) {
+      await setBadge(tabId, 'error', `Mini AI: ${missingKey}`);
       await injectPanel(tabId);
-      await showPanel(tabId, { title: 'Поиск ответа', error: message });
+      await showPanel(tabId, { title: 'Поиск ответа', error: missingKey });
       await chrome.runtime.openOptionsPage().catch(() => {});
-      return { status: 'no_api_key' };
+      return { status: 'no_api_key', message: missingKey };
     }
 
     await setBadge(tabId, 'asking', 'Mini AI: ищу ответ на выделенный текст…');
@@ -690,7 +719,7 @@ async function runSelection(tabId, rawText) {
     await setBadge(tabId, 'result', 'Mini AI: ответ на выделенный текст готов');
     return { status: 'answered', code, ...result };
   } catch (error) {
-    const message = friendlyMessage(error);
+    const message = friendlyMessage(error, settings);
     await showPanel(tabId, { title: 'Ответ на выделенный текст', error: message });
     await setBadge(tabId, 'error', `Mini AI: ${message}`);
     return { status: 'error', code: error?.code || 'unknown', message };

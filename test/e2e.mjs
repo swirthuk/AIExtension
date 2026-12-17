@@ -1154,6 +1154,61 @@ async function main() {
     }
   });
 
+  await check('Groq is used for context-menu selection and errors name Groq', async () => {
+    const page = await openPage(`${baseUrl}/plain.html`);
+    const setGroqSettings = (key) =>
+      swEval(`(async () => {
+        const key = 'mini_ai_settings_v2';
+        const data = await chrome.storage.local.get(key);
+        const settings = data[key];
+        settings.provider = 'groq';
+        settings.apiKey = 'test-key';
+        settings.groqApiKey = ${JSON.stringify(key)};
+        settings.groqModel = 'llama-3.3-70b-versatile';
+        await chrome.storage.local.set({ [key]: settings });
+        return 'ok';
+      })()`);
+    try {
+      await setStub({ answer: 'Канберра', selectionExplanation: 'Столица Австралии', confidence: 0.95 });
+      await setGroqSettings('groq-selection-key');
+      const result = await swEval(`self.__miniAiRunSelection(${page.tabId}, 'Столица Австралии?')`);
+      assert.equal(result.status, 'answered', JSON.stringify(result));
+      const info = await swEval(`({ url: self.__stub.lastUrl, headers: self.__stub.lastHeaders })`);
+      assert.equal(info.url, 'https://api.groq.com/openai/v1/chat/completions');
+      assert.equal(info.headers.Authorization, 'Bearer groq-selection-key');
+
+      // A missing Groq key must not look like a DeepSeek key problem and must
+      // not send a request.
+      await setStub({});
+      await setGroqSettings('');
+      const missing = await swEval(`self.__miniAiRunSelection(${page.tabId}, 'Столица Австралии?')`);
+      assert.equal(missing.status, 'no_api_key', JSON.stringify(missing));
+      assert.match(missing.message || '', /Groq/);
+      assert.doesNotMatch(missing.message || '', /DeepSeek/);
+      assert.equal(await swEval('self.__stub.calls'), 0, 'no request expected without a Groq key');
+      assert.match((await pageSnapshot(page)).panelText, /API-ключ Groq/);
+
+      // Provider errors from Groq must keep the Groq wording, not DeepSeek's.
+      await setStub({ fail: true });
+      await setGroqSettings('groq-selection-key');
+      const failed = await swEval(`self.__miniAiRunSelection(${page.tabId}, 'Столица Австралии?')`);
+      assert.equal(failed.status, 'error', JSON.stringify(failed));
+      assert.match(failed.message || '', /Groq/);
+      assert.doesNotMatch(failed.message || '', /DeepSeek/);
+    } finally {
+      await swEval(`(async () => {
+        const key = 'mini_ai_settings_v2';
+        const data = await chrome.storage.local.get(key);
+        const settings = data[key];
+        settings.provider = 'deepseek';
+        settings.groqApiKey = '';
+        await chrome.storage.local.set({ [key]: settings });
+        return 'ok';
+      })()`);
+      await closePage(page);
+    }
+  });
+
   await check('identical question is answered from cache (no duplicate request)', async () => {
     const page = await openPage(`${baseUrl}/radio-labels.html`);
     try {
