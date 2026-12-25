@@ -16,8 +16,12 @@ import {
 } from './api/prompt.js';
 import { STORAGE_KEY, getSettings } from './lib/settings.js';
 import { googleAiUrl } from './lib/google-ai.js';
+import { isCancelled, throwIfAborted } from './api/abort.js';
 
 const ANALYSIS_WAIT_MS = 4000;
+// Two toolbar clicks closer than this are a double-click: abort the job and
+// remove its result instead of starting another analysis.
+const DOUBLE_CLICK_WINDOW_MS = 350;
 const CACHE_TTL_MS = 30 * 60 * 1000;
 const CACHE_MAX_ENTRIES = 40;
 const HIGHLIGHT_MIN_CONFIDENCE = 0.3;
@@ -26,7 +30,7 @@ const MAX_TASKS = 15;
 // harder for the model to keep straight, so questions are sent in two chunks.
 const REQUEST_CHUNK_SIZE = 8;
 const SELECTION_MAX_LENGTH = 4000;
-const DEFAULT_TITLE = 'Mini AI — проанализировать задания на странице';
+const DEFAULT_TITLE = 'Mini AI — клик: анализ, двойной клик: отменить';
 const MENU_SELECTION = 'mini-ai-selection';
 const MENU_GOOGLE_AI = 'mini-ai-google-ai';
 const MENU_PAGE = 'mini-ai-page';
@@ -34,6 +38,7 @@ const MENU_SETTINGS = 'mini-ai-settings';
 
 const jobs = new Map();
 const selectionJobs = new Map();
+const lastActionClick = new Map();
 let menuIds = [];
 
 // ---------------------------------------------------------------------------
@@ -231,7 +236,8 @@ async function writeCache(hash, entry) {
 // Vision fallback for rasterised (uncopyable) text
 // ---------------------------------------------------------------------------
 
-async function runVisionFallback(tabId, settings) {
+async function runVisionFallback(tabId, settings, signal) {
+  throwIfAborted(signal);
   await setBadge(tabId, 'reading', 'Mini AI: читаю текст со скриншота…');
 
   const tab = await chrome.tabs.get(tabId);
@@ -248,10 +254,12 @@ async function runVisionFallback(tabId, settings) {
   ]).finally(() => {
     if (timer) clearTimeout(timer);
   });
+  throwIfAborted(signal);
   if (!image) throw new MiniAiError('vision_failed', 'Не удалось сделать скриншот страницы.');
 
   await setBadge(tabId, 'asking', 'Mini AI: распознаю текст на изображении…');
-  const answers = await requestVisionAnswers(settings, image);
+  const answers = await requestVisionAnswers(settings, image, { signal });
+  throwIfAborted(signal);
   if (!answers.length) throw new MiniAiError('no_answer', 'На скриншоте не удалось прочитать вопросы.');
 
   await showPanel(tabId, {
@@ -264,6 +272,7 @@ async function runVisionFallback(tabId, settings) {
       confidence: answer.confidence
     }))
   });
+  throwIfAborted(signal);
   await setBadge(tabId, 'result', `Mini AI: прочитано со скриншота, ответов: ${answers.length}`);
 
   return { status: 'vision', total: answers.length, answers };
@@ -336,14 +345,19 @@ async function runForTab(tab, { force = false } = {}) {
   const tabId = tab?.id;
   if (tabId == null) return { status: 'no_tab' };
   if (jobs.has(tabId)) return { status: 'busy' };
-  jobs.set(tabId, { startedAt: Date.now() });
+  const controller = new AbortController();
+  const job = { startedAt: Date.now(), controller };
+  const signal = controller.signal;
+  jobs.set(tabId, job);
 
   let keepAlive = null;
   let settings = null;
   try {
+    throwIfAborted(signal);
     // Second click on an already annotated page removes highlights and the panel.
     if (!force) {
       const states = await readFrameStates(tabId);
+      throwIfAborted(signal);
       if (states.some((entry) => Number(entry.applied) > 0 || entry.panel)) {
         await clearFrames(tabId);
         await setBadge(tabId, 'idle');
@@ -352,6 +366,7 @@ async function runForTab(tab, { force = false } = {}) {
     }
 
     settings = await getSettings();
+    throwIfAborted(signal);
     const missingKey = missingProviderKeyMessage(settings);
     if (missingKey) {
       await setBadge(tabId, 'error', `Mini AI: ${missingKey}`);
@@ -361,17 +376,24 @@ async function runForTab(tab, { force = false } = {}) {
     }
 
     await setBadge(tabId, 'reading');
+    throwIfAborted(signal);
     await injectIntoFrames(tabId);
+    throwIfAborted(signal);
 
     // Fast path first; only wait for late-rendered quizzes when nothing was found.
     let found = await analyzeFrames(tabId, 0);
-    if (!found.length) found = await analyzeFrames(tabId, ANALYSIS_WAIT_MS);
+    throwIfAborted(signal);
+    if (!found.length) {
+      found = await analyzeFrames(tabId, ANALYSIS_WAIT_MS);
+      throwIfAborted(signal);
+    }
     if (!found.length) {
       // Nothing readable in the DOM: try reading the page as an image.
       if (settings.visionFallback && canUseVision(settings)) {
         try {
-          return await runVisionFallback(tabId, settings);
+          return await runVisionFallback(tabId, settings, signal);
         } catch (error) {
+          if (isCancelled(error, signal)) throw error;
           const visionMessage = friendlyMessage(error, settings);
           await setBadge(tabId, 'error', `Mini AI: ${visionMessage}`);
           await notifyFrame(tabId, visionMessage);
@@ -447,6 +469,7 @@ async function runForTab(tab, { force = false } = {}) {
 
     if (pending.length || openPending.length) {
       await setBadge(tabId, 'asking');
+      throwIfAborted(signal);
       startKeepAlive();
     }
 
@@ -461,10 +484,12 @@ async function runForTab(tab, { force = false } = {}) {
         chunks.map((chunk) =>
           requestAnswers(
             settings,
-            chunk.map((entry) => ({ question: entry.group.question, options: entry.optionTexts }))
+            chunk.map((entry) => ({ question: entry.group.question, options: entry.optionTexts })),
+            { signal }
           )
         )
       );
+      throwIfAborted(signal);
 
       const writes = [];
       settled.forEach((outcome, chunkIndex) => {
@@ -519,8 +544,15 @@ async function runForTab(tab, { force = false } = {}) {
       if (batch.length) chunks.push(batch);
 
       const settled = await Promise.allSettled(
-        chunks.map((chunk) => requestOpenAnswers(settings, chunk.map((entry) => ({ question: entry.group.question }))))
+        chunks.map((chunk) =>
+          requestOpenAnswers(
+            settings,
+            chunk.map((entry) => ({ question: entry.group.question })),
+            { signal }
+          )
+        )
       );
+      throwIfAborted(signal);
 
       const writes = [];
       settled.forEach((outcome, chunkIndex) => {
@@ -553,6 +585,7 @@ async function runForTab(tab, { force = false } = {}) {
 
     // Choice questions and open tasks are independent: ask both in parallel.
     await Promise.all([askChoice(), askOpen()]);
+    throwIfAborted(signal);
 
     const highlights = [];
     const skipped = [];
@@ -578,13 +611,16 @@ async function runForTab(tab, { force = false } = {}) {
 
     let applied = null;
     if (highlights.length) {
+      throwIfAborted(signal);
       applied = await applyHighlights(
         tabId,
         frameId,
         highlights.map(({ hash, optionIndex, optionText }) => ({ hash, optionIndex, optionText }))
       );
+      throwIfAborted(signal);
     }
 
+    throwIfAborted(signal);
     const openResult = openAnswers.length
       ? await applyOpenAnswers(
           tabId,
@@ -599,6 +635,7 @@ async function runForTab(tab, { force = false } = {}) {
           }))
         )
       : { ok: false, applied: [], failed: [] };
+    throwIfAborted(signal);
 
     const highlightedCount = applied?.ok ? applied.applied.length : 0;
     const answeredCount = openResult.applied?.length || 0;
@@ -638,6 +675,7 @@ async function runForTab(tab, { force = false } = {}) {
     if (answeredCount) titleParts.push(`ответов на задания: ${answeredCount}`);
     if (skipped.length) titleParts.push(`пропущено ${skipped.length}`);
     if (failures.length) titleParts.push(`ошибок ${failures.length}`);
+    throwIfAborted(signal);
     await setBadge(tabId, 'result', `Mini AI: ${titleParts.join(' · ')}`);
 
     return {
@@ -658,13 +696,18 @@ async function runForTab(tab, { force = false } = {}) {
       frameId
     };
   } catch (error) {
+    if (isCancelled(error, signal)) {
+      await clearFrames(tabId);
+      await setBadge(tabId, 'idle', 'Mini AI: анализ отменён');
+      return { status: 'cancelled' };
+    }
     const message = friendlyMessage(error, settings);
     await setBadge(tabId, 'error', `Mini AI: ${message}`);
     await notifyFrame(tabId, message);
     return { status: 'error', code: error?.code || 'unknown', message };
   } finally {
     if (keepAlive) clearInterval(keepAlive);
-    jobs.delete(tabId);
+    if (jobs.get(tabId) === job) jobs.delete(tabId);
   }
 }
 
@@ -677,12 +720,17 @@ async function runSelection(tabId, rawText) {
   const text = String(rawText || '').trim().slice(0, SELECTION_MAX_LENGTH);
   if (!text) return { status: 'no_selection' };
   if (selectionJobs.has(tabId)) return { status: 'busy' };
-  selectionJobs.set(tabId, { startedAt: Date.now() });
+  const controller = new AbortController();
+  const job = { startedAt: Date.now(), controller };
+  const signal = controller.signal;
+  selectionJobs.set(tabId, job);
 
   let keepAlive = null;
   let settings = null;
   try {
+    throwIfAborted(signal);
     settings = await getSettings();
+    throwIfAborted(signal);
     const missingKey = missingProviderKeyMessage(settings);
     if (missingKey) {
       await setBadge(tabId, 'error', `Mini AI: ${missingKey}`);
@@ -693,12 +741,15 @@ async function runSelection(tabId, rawText) {
     }
 
     await setBadge(tabId, 'asking', 'Mini AI: ищу ответ на выделенный текст…');
+    throwIfAborted(signal);
     await injectPanel(tabId);
+    throwIfAborted(signal);
     const shown = await showPanel(tabId, {
       title: 'Поиск ответа',
       subtitle: text.length > 160 ? `${text.slice(0, 160)}…` : text,
       loading: true
     });
+    throwIfAborted(signal);
     if (!shown) {
       const message = 'На этой странице расширение работать не может.';
       await setBadge(tabId, 'error', `Mini AI: ${message}`);
@@ -709,23 +760,30 @@ async function runSelection(tabId, rawText) {
       chrome.runtime.getPlatformInfo().catch(() => {});
     }, 20000);
 
-    const result = await requestSelectionAnswer(settings, text);
+    const result = await requestSelectionAnswer(settings, text, { signal });
+    throwIfAborted(signal);
     const code = isCodingTask(text);
     await showPanel(tabId, {
       title: 'Ответ на выделенный текст',
       subtitle: text.length > 160 ? `${text.slice(0, 160)}…` : text,
       items: [{ answer: result.answer, explanation: result.explanation, confidence: result.confidence, code }]
     });
+    throwIfAborted(signal);
     await setBadge(tabId, 'result', 'Mini AI: ответ на выделенный текст готов');
     return { status: 'answered', code, ...result };
   } catch (error) {
+    if (isCancelled(error, signal)) {
+      await clearFrames(tabId);
+      await setBadge(tabId, 'idle', 'Mini AI: анализ отменён');
+      return { status: 'cancelled' };
+    }
     const message = friendlyMessage(error, settings);
     await showPanel(tabId, { title: 'Ответ на выделенный текст', error: message });
     await setBadge(tabId, 'error', `Mini AI: ${message}`);
     return { status: 'error', code: error?.code || 'unknown', message };
   } finally {
     if (keepAlive) clearInterval(keepAlive);
-    selectionJobs.delete(tabId);
+    if (selectionJobs.get(tabId) === job) selectionJobs.delete(tabId);
   }
 }
 
@@ -772,8 +830,45 @@ async function syncContextMenus() {
 // Event wiring
 // ---------------------------------------------------------------------------
 
+function cancelTabJobs(tabId) {
+  let cancelled = false;
+  for (const map of [jobs, selectionJobs]) {
+    const job = map.get(tabId);
+    if (job && !job.controller.signal.aborted) {
+      job.controller.abort();
+      cancelled = true;
+    }
+  }
+  return cancelled;
+}
+
+/**
+ * The toolbar icon has no popup: a click (or shortcut) starts analysis, while
+ * two clicks within DOUBLE_CLICK_WINDOW_MS abort the running request and clear
+ * its result. Every click is timestamped per tab, so a double-click works both
+ * while the model is thinking and when the answer is already on the page.
+ */
+async function handleActionClick(tab) {
+  const tabId = tab?.id;
+  if (tabId == null) return { status: 'no_tab' };
+  const now = Date.now();
+  const previous = lastActionClick.get(tabId) || 0;
+  const isDoubleClick = now - previous <= DOUBLE_CLICK_WINDOW_MS;
+  lastActionClick.set(tabId, now);
+
+  if (isDoubleClick) {
+    const cancelled = cancelTabJobs(tabId);
+    await clearFrames(tabId);
+    await setBadge(tabId, 'idle', cancelled ? 'Mini AI: анализ отменён' : 'Mini AI: ответ убран');
+    return { status: 'cancelled', cancelled };
+  }
+
+  if (jobs.has(tabId) || selectionJobs.has(tabId)) return { status: 'busy' };
+  return runForTab(tab);
+}
+
 chrome.action.onClicked.addListener((tab) => {
-  void runForTab(tab);
+  void handleActionClick(tab);
   return false;
 });
 
@@ -810,8 +905,10 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 });
 
 chrome.tabs.onRemoved.addListener((tabId) => {
+  cancelTabJobs(tabId);
   jobs.delete(tabId);
   selectionJobs.delete(tabId);
+  lastActionClick.delete(tabId);
 });
 
 void syncContextMenus();
@@ -820,6 +917,7 @@ void syncContextMenus();
 // because CDP cannot click the browser toolbar icon or open a native menu.
 globalThis.__miniAiRunForTab = runForTab;
 globalThis.__miniAiRunSelection = runSelection;
+globalThis.__miniAiHandleActionClick = handleActionClick;
 globalThis.__miniAiGetMenuIds = () => menuIds.slice();
 globalThis.__miniAiSyncMenus = syncContextMenus;
 globalThis.__miniAiGoogleAiUrl = googleAiUrl;

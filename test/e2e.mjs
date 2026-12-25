@@ -185,41 +185,46 @@ async function launchChrome() {
   if (!loaded?.id) throw new Error('Extensions.loadUnpacked did not return an extension id');
   console.log(`loaded unpacked extension ${loaded.id}`);
 
-  // Find the extension service worker by manifest name, then attach.
-  let extensionId = null;
-  for (let attempt = 0; attempt < 60 && !extensionId; attempt += 1) {
+  // Find the extension service worker by the id returned from loadUnpacked.
+  // Matching by manifest name would break whenever the visible extension name
+  // is changed (for example while testing a different design).
+  let swTargetId = null;
+  for (let attempt = 0; attempt < 60 && !swTargetId; attempt += 1) {
     const { targetInfos } = await cdp.send('Target.getTargets');
     for (const target of targetInfos.filter((info) => info.type === 'service_worker')) {
+      let sessionId = null;
       try {
-        const { sessionId } = await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true });
-        const info = await evaluate(sessionId, 'JSON.stringify(chrome.runtime.getManifest())');
-        const manifest = JSON.parse(info);
-        if (/Mini AI/i.test(manifest.name)) {
-          extensionId = new URL(target.url).host;
-          swSession = sessionId;
-          break;
-        }
-        await cdp.send('Target.detachFromTarget', { sessionId });
+        if (new URL(target.url).host !== loaded.id) continue;
+        ({ sessionId } = await cdp.send('Target.attachToTarget', { targetId: target.targetId, flatten: true }));
+        // A freshly registered worker can exist for a moment before its
+        // extension APIs are injected, so retry until runtime is reachable.
+        const ready = await evaluate(sessionId, 'Boolean(globalThis.chrome?.runtime?.id)');
+        if (!ready) throw new Error('service worker is not ready yet');
+        swTargetId = target.targetId;
+        swSession = sessionId;
+        break;
       } catch {
+        if (sessionId) await cdp.send('Target.detachFromTarget', { sessionId }).catch(() => {});
         /* target went away */
       }
     }
-    if (!extensionId) await sleep(250);
+    if (!swTargetId) await sleep(250);
   }
-  if (!extensionId) throw new Error('Mini AI service worker not found — extension failed to load');
-  return extensionId;
+  if (!swTargetId) throw new Error('Mini AI service worker not found — extension failed to load');
+  return loaded.id;
 }
 
 async function installStub() {
   await swEval(`
     (async () => {
-      self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', lastHeaders: null, lastBody: null, vision: null };
+      self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', lastHeaders: null, lastBody: null, lastSignal: null, vision: null };
       self.fetch = async function (url, init) {
         const urlText = String(url);
         const isGemini = urlText.includes('generativelanguage.googleapis.com');
         self.__stub.calls += 1;
         self.__stub.lastUrl = urlText;
         self.__stub.lastHeaders = init.headers || {};
+        self.__stub.lastSignal = init.signal || null;
         let body = {};
         try {
           body = JSON.parse(init.body);
@@ -317,7 +322,7 @@ async function installStub() {
 
 async function setStub(patch) {
   await swEval(`(async () => {
-    self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', lastHeaders: null, lastBody: null, vision: null };
+    self.__stub = { answer: '', answers: null, confidence: 0.9, raw: null, rawSequence: null, fail: false, failFromCall: 0, delay: 0, calls: 0, visionCalls: 0, lastImage: '', lastUrl: '', lastSystem: '', lastHeaders: null, lastBody: null, lastSignal: null, vision: null };
     Object.assign(self.__stub, ${JSON.stringify(patch)});
     await chrome.storage.session.clear();
     return 'ok';
@@ -1240,6 +1245,113 @@ async function main() {
     }
   });
 
+  await check('double-click while the model is thinking cancels the request', async () => {
+    const page = await openPage(`${baseUrl}/radio-labels.html`);
+    try {
+      await setStub({ answer: 'Волга', confidence: 0.9, raw: null, fail: false, delay: 900, calls: 0 });
+      const running = runAnalysis(page.tabId, { force: true });
+      let calls = 0;
+      for (let attempt = 0; attempt < 100 && !calls; attempt += 1) {
+        calls = await swEval('self.__stub.calls');
+        if (!calls) await sleep(25);
+      }
+      assert.ok(calls >= 1, 'provider request did not start');
+
+      const startedAt = Date.now();
+      const first = await swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      assert.equal(first.status, 'busy', JSON.stringify(first));
+      const second = await swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      assert.equal(second.status, 'cancelled', JSON.stringify(second));
+      assert.equal(second.cancelled, true);
+
+      const result = await running;
+      assert.equal(result.status, 'cancelled', JSON.stringify(result));
+      assert.ok(Date.now() - startedAt < 700, 'cancellation waited for the provider delay');
+      const snapshot = await pageSnapshot(page);
+      assert.equal(snapshot.highlightCount, 0, 'a cancelled request must not highlight an answer');
+      assert.equal(snapshot.notice, false, 'cancellation should not look like an error');
+      assert.equal(await swEval('self.__stub.lastSignal.aborted'), true, 'the fetch signal was not aborted');
+      const cacheKeys = await swEval(
+        `chrome.storage.session.get(null).then((data) => Object.keys(data).filter((key) => key.startsWith('cache:')))`
+      );
+      assert.deepEqual(cacheKeys, [], 'a cancelled answer was written to the cache');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('double-click from idle stops before any result is produced', async () => {
+    const page = await openPage(`${baseUrl}/radio-labels.html`);
+    try {
+      await setStub({ answer: 'Волга', confidence: 0.9, raw: null, fail: false, delay: 600, calls: 0 });
+      const firstClick = swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      await sleep(80);
+      const secondClick = swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      const [first, second] = await Promise.all([firstClick, secondClick]);
+      assert.equal(second.status, 'cancelled', JSON.stringify(second));
+      assert.equal(second.cancelled, true);
+      assert.equal(first.status, 'cancelled', JSON.stringify(first));
+      const snapshot = await pageSnapshot(page);
+      assert.equal(snapshot.highlightCount, 0);
+      assert.equal(snapshot.notice, false);
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('double-click on a finished result clears it without restarting analysis', async () => {
+    const page = await openPage(`${baseUrl}/radio-labels.html`);
+    try {
+      await setStub({ answer: 'Волга', confidence: 0.9, raw: null, fail: false, delay: 0, calls: 0 });
+      const first = await swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      assert.equal(first.status, 'highlighted', JSON.stringify(first));
+      assert.equal((await pageSnapshot(page)).highlightCount, 1);
+      assert.equal(await swEval('self.__stub.calls'), 1);
+
+      await sleep(420);
+      const firstOfDouble = swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      await sleep(60);
+      const secondOfDouble = swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      const [a, b] = await Promise.all([firstOfDouble, secondOfDouble]);
+      assert.equal(b.status, 'cancelled', JSON.stringify(b));
+      assert.ok(['cleared', 'cancelled'].includes(a.status), JSON.stringify(a));
+      assert.equal((await pageSnapshot(page)).highlightCount, 0, 'double-click did not remove the highlight');
+
+      await sleep(500);
+      assert.equal((await pageSnapshot(page)).highlightCount, 0, 'the highlight reappeared after double-click');
+      assert.equal(await swEval('self.__stub.calls'), 1, 'double-click started a new request');
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('double-click also cancels an in-flight selection answer', async () => {
+    const page = await openPage(`${baseUrl}/plain.html`);
+    try {
+      await setStub({ answer: 'Канберра', confidence: 0.9, delay: 900, calls: 0 });
+      const running = swEval(`self.__miniAiRunSelection(${page.tabId}, 'Столица Австралии?')`);
+      let calls = 0;
+      for (let attempt = 0; attempt < 100 && !calls; attempt += 1) {
+        calls = await swEval('self.__stub.calls');
+        if (!calls) await sleep(25);
+      }
+      assert.ok(calls >= 1, 'selection request did not start');
+
+      const first = await swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      assert.equal(first.status, 'busy', JSON.stringify(first));
+      const second = await swEval(`self.__miniAiHandleActionClick({ id: ${page.tabId} })`);
+      assert.equal(second.status, 'cancelled', JSON.stringify(second));
+      assert.equal(second.cancelled, true);
+
+      const result = await running;
+      assert.equal(result.status, 'cancelled', JSON.stringify(result));
+      assert.equal((await pageSnapshot(page)).panel, false, 'the loading panel was not closed');
+      assert.equal(await swEval('self.__stub.lastSignal.aborted'), true);
+    } finally {
+      await closePage(page);
+    }
+  });
+
   await check('options page renders without script errors', async () => {
     const page = await openPage(`chrome-extension://${extensionId}/options.html`);
     try {
@@ -1268,11 +1380,19 @@ async function main() {
       assert.equal(info.openTasks, true);
       assert.equal(info.contextMenu, true);
       assert.equal(info.codeLanguage, 'java');
-      assert.match(info.version, /^v2\.8\./);
+      assert.match(info.version, /^v2\.9\./);
       assert.deepEqual(page.consoleErrors, []);
     } finally {
       await closePage(page);
     }
+  });
+
+  await check('keyboard shortcut is registered', async () => {
+    const commands = await swEval('chrome.commands.getAll()');
+    const run = commands.find((command) => command.name === '_execute_action');
+    assert.ok(run, 'action command is missing');
+    assert.ok(run.shortcut, 'shortcut is not assigned');
+    assert.match(run.shortcut, /K$/);
   });
 
   await check('service worker survives a second run (MV3 module worker)', async () => {

@@ -19,6 +19,8 @@ import {
 } from '../api/prompt.js';
 import { normalizeText, resolveAnswer } from '../api/match.js';
 import { GOOGLE_AI_MAX_QUERY_LENGTH, googleAiUrl } from '../lib/google-ai.js';
+import { abortableDelay, cancelledError, createAbortContext, isCancelled } from '../api/abort.js';
+import { requestAnswers } from '../api/index.js';
 
 test('googleAiUrl builds an AI Mode search URL and encodes the selection', () => {
   const url = googleAiUrl('  Напиши сортировку\nпузырьком  ');
@@ -269,4 +271,81 @@ test('parseSelectionAnswer accepts JSON and falls back to plain text', () => {
   assert.equal(plain.explanation, '');
 
   assert.throws(() => parseSelectionAnswer('{"answer":""}'), (error) => error.code === 'no_answer');
+});
+
+test('abortableDelay rejects immediately when its signal is aborted', async () => {
+  const controller = new AbortController();
+  const pending = abortableDelay(5000, controller.signal);
+  const startedAt = Date.now();
+  controller.abort();
+  await assert.rejects(pending, (error) => error.code === 'cancelled');
+  assert.ok(Date.now() - startedAt < 500, 'abortableDelay did not wake immediately');
+  assert.equal(isCancelled(cancelledError()), true);
+});
+
+test('createAbortContext forwards an external abort to the fetch signal', () => {
+  const external = new AbortController();
+  const context = createAbortContext(5000, external.signal);
+  assert.equal(context.signal.aborted, false);
+  external.abort();
+  assert.equal(context.signal.aborted, true);
+  assert.equal(context.timedOut(), false);
+  context.cleanup();
+});
+
+test('requestAnswers aborts an in-flight fetch and reports cancellation', async () => {
+  const originalFetch = globalThis.fetch;
+  let fetchSignal = null;
+  globalThis.fetch = (url, init) =>
+    new Promise((_, reject) => {
+      fetchSignal = init.signal;
+      init.signal.addEventListener(
+        'abort',
+        () => reject(init.signal.reason || new DOMException('Aborted', 'AbortError')),
+        { once: true }
+      );
+    });
+  try {
+    const controller = new AbortController();
+    const pending = requestAnswers(
+      { provider: 'deepseek', apiKey: 'test-key', model: 'deepseek-flash' },
+      [{ question: '2 + 2?', options: ['3', '4'] }],
+      { signal: controller.signal }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    assert.ok(fetchSignal, 'the provider request did not start');
+    assert.equal(fetchSignal.aborted, false);
+    controller.abort();
+    await assert.rejects(pending, (error) => error.code === 'cancelled');
+    assert.equal(fetchSignal.aborted, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('cancellation interrupts the retry delay without sending a second request', async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => {
+    calls += 1;
+    throw new TypeError('network down');
+  };
+  try {
+    const controller = new AbortController();
+    const pending = requestAnswers(
+      { provider: 'deepseek', apiKey: 'test-key', model: 'deepseek-flash' },
+      [{ question: '2 + 2?', options: ['3', '4'] }],
+      { signal: controller.signal }
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(calls, 1, 'first attempt should have finished');
+    const startedAt = Date.now();
+    controller.abort();
+    await assert.rejects(pending, (error) => error.code === 'cancelled');
+    assert.ok(Date.now() - startedAt < 500, 'retry delay was not interrupted');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(calls, 1, 'a cancelled job must not retry');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

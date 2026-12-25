@@ -9,6 +9,7 @@
 
 import { MiniAiError, buildVisionMessages, parseVisionAnswers } from './prompt.js';
 import { mapHttpError, readErrorDetail } from './deepseek.js';
+import { cancelledError, createAbortContext, isCancelled, throwIfAborted } from './abort.js';
 
 const DEFAULT_BASE_URL = 'https://api.deepseek.com';
 const VISION_MODEL = 'deepseek-flash';
@@ -26,7 +27,8 @@ export function canUseVision(settings) {
  * @param {string} imageDataUrl JPEG/PNG data URL of the visible tab
  * @returns {Promise<Array<{question:string, answer:string, confidence:number, explanation:string}>>}
  */
-export async function requestVisionAnswers(settings, imageDataUrl) {
+export async function requestVisionAnswers(settings, imageDataUrl, { signal } = {}) {
+  throwIfAborted(signal);
   const apiKey = String(settings.apiKey || '').trim();
   if (!apiKey) throw new MiniAiError('no_api_key', 'Не задан API-ключ DeepSeek.');
   if (!imageDataUrl || !/^data:image\/(jpeg|png|webp);base64,/i.test(imageDataUrl)) {
@@ -35,45 +37,64 @@ export async function requestVisionAnswers(settings, imageDataUrl) {
 
   const baseUrl = String(settings.baseUrl || DEFAULT_BASE_URL).trim().replace(/\/+$/, '') || DEFAULT_BASE_URL;
   const timeoutMs = Math.max(5000, Math.min(120000, Number(settings.timeoutMs) || 30000));
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new DOMException('timeout', 'TimeoutError')), timeoutMs);
+  const context = createAbortContext(timeoutMs, signal);
+  let rejectOnAbort = null;
+  const aborted = new Promise((_, reject) => {
+    rejectOnAbort = () => reject(cancelledError());
+    if (signal?.aborted) rejectOnAbort();
+    else signal?.addEventListener('abort', rejectOnAbort, { once: true });
+  });
 
-  let response;
   try {
-    response = await fetch(`${baseUrl}/chat/completions`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
-      body: JSON.stringify({
-        model: VISION_MODEL,
-        messages: buildVisionMessages(imageDataUrl),
-        temperature: 0.1,
-        max_tokens: 1200,
-        response_format: { type: 'json_object' },
-        stream: false
-      }),
-      signal: controller.signal
-    });
-  } catch (error) {
-    if (error?.name === 'TimeoutError' || error?.name === 'AbortError') {
-      throw new MiniAiError('timeout', `ИИ не ответил за ${Math.round(timeoutMs / 1000)} с.`);
+    let response;
+    try {
+      response = await Promise.race([
+        fetch(`${baseUrl}/chat/completions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${apiKey}` },
+          body: JSON.stringify({
+            model: VISION_MODEL,
+            messages: buildVisionMessages(imageDataUrl),
+            temperature: 0.1,
+            max_tokens: 1200,
+            response_format: { type: 'json_object' },
+            stream: false
+          }),
+          signal: context.signal
+        }),
+        aborted
+      ]);
+    } catch (error) {
+      if (isCancelled(error, signal)) throw cancelledError();
+      if (context.timedOut() || error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        throw new MiniAiError('timeout', `ИИ не ответил за ${Math.round(timeoutMs / 1000)} с.`);
+      }
+      throw new MiniAiError('network_error', 'Не удалось связаться с api.deepseek.com.');
     }
-    throw new MiniAiError('network_error', 'Не удалось связаться с api.deepseek.com.');
+
+    throwIfAborted(signal);
+    if (!response.ok) throw mapHttpError(response.status, await readErrorDetail(response));
+    throwIfAborted(signal);
+
+    let data;
+    try {
+      data = await Promise.race([response.json(), aborted]);
+    } catch (error) {
+      if (isCancelled(error, signal)) throw cancelledError();
+      if (context.timedOut() || error?.name === 'TimeoutError' || error?.name === 'AbortError') {
+        throw new MiniAiError('timeout', `ИИ не ответил за ${Math.round(timeoutMs / 1000)} с.`);
+      }
+      throw new MiniAiError('invalid_response', 'DeepSeek вернул некорректный ответ.');
+    }
+    throwIfAborted(signal);
+
+    const content = data?.choices?.[0]?.message?.content;
+    if (typeof content !== 'string' || !content.trim()) {
+      throw new MiniAiError('empty_response', 'Модель не прочитала текст на скриншоте.');
+    }
+    return parseVisionAnswers(content);
   } finally {
-    clearTimeout(timer);
+    context.cleanup();
+    signal?.removeEventListener('abort', rejectOnAbort);
   }
-
-  if (!response.ok) throw mapHttpError(response.status, await readErrorDetail(response));
-
-  let data;
-  try {
-    data = await response.json();
-  } catch {
-    throw new MiniAiError('invalid_response', 'DeepSeek вернул некорректный ответ.');
-  }
-
-  const content = data?.choices?.[0]?.message?.content;
-  if (typeof content !== 'string' || !content.trim()) {
-    throw new MiniAiError('empty_response', 'Модель не прочитала текст на скриншоте.');
-  }
-  return parseVisionAnswers(content);
 }

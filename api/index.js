@@ -21,13 +21,16 @@ import { requestDeepSeek } from './deepseek.js';
 import { requestGemini } from './gemini.js';
 import { requestGroq } from './groq.js';
 import { requestPollinations } from './pollinations.js';
+import {
+  abortableDelay,
+  cancelledError,
+  createAbortContext,
+  isCancelled,
+  throwIfAborted
+} from './abort.js';
 
 const RETRY_DELAY_MS = 900;
 const MAX_QUESTIONS_PER_REQUEST = 8;
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function pickProvider(settings) {
   if (settings?.provider === 'pollinations') return requestPollinations;
@@ -40,32 +43,44 @@ function isRetryable(error) {
   return error instanceof MiniAiError && ['network_error', 'server_error'].includes(error.code);
 }
 
-async function callProvider(settings, messages, timeoutMs) {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new DOMException('timeout', 'TimeoutError')), timeoutMs);
+async function callProvider(settings, messages, timeoutMs, signal) {
+  throwIfAborted(signal);
+  const context = createAbortContext(timeoutMs, signal);
   const provider = pickProvider(settings);
+  let rejectOnAbort = null;
+  // Race even providers whose fetch implementation ignores AbortSignal, so
+  // cancellation always returns control immediately.
+  const aborted = new Promise((_, reject) => {
+    rejectOnAbort = () => reject(cancelledError());
+    if (signal?.aborted) rejectOnAbort();
+    else signal?.addEventListener('abort', rejectOnAbort, { once: true });
+  });
   try {
-    return await provider(settings, messages, { signal: controller.signal });
+    return await Promise.race([provider(settings, messages, { signal: context.signal }), aborted]);
   } catch (error) {
-    if (error?.name === 'TimeoutError' || (error?.name === 'AbortError' && !error?.code)) {
+    if (isCancelled(error, signal)) throw cancelledError();
+    if (context.timedOut() || error?.name === 'TimeoutError' || (error?.name === 'AbortError' && !error?.code)) {
       throw new MiniAiError('timeout', `ИИ не ответил за ${Math.round(timeoutMs / 1000)} с. Попробуйте ещё раз.`);
     }
     throw error;
   } finally {
-    clearTimeout(timer);
+    context.cleanup();
+    signal?.removeEventListener('abort', rejectOnAbort);
   }
 }
 
 /** One provider call with a single retry for network/5xx failures. */
-async function callWithRetry(callSettings, messages, timeoutMs) {
+async function callWithRetry(callSettings, messages, timeoutMs, signal) {
+  throwIfAborted(signal);
   let raw;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      raw = await callProvider(callSettings, messages, timeoutMs);
+      raw = await callProvider(callSettings, messages, timeoutMs, signal);
       break;
     } catch (error) {
+      if (isCancelled(error, signal)) throw cancelledError();
       if (attempt === 0 && isRetryable(error)) {
-        await delay(RETRY_DELAY_MS);
+        await abortableDelay(RETRY_DELAY_MS, signal);
         continue;
       }
       throw error;
@@ -153,7 +168,8 @@ function assertQuestions(questions) {
  *   optionIndex?:number, matchMethod?:string, code?:string, message?:string}>>}
  *   One entry per input question, in the same order.
  */
-export async function requestAnswers(settings, questions) {
+export async function requestAnswers(settings, questions, { signal } = {}) {
+  throwIfAborted(signal);
   if (!Array.isArray(questions) || questions.length > MAX_QUESTIONS_PER_REQUEST) {
     throw new MiniAiError('too_many_questions', `За один запрос можно спросить не более ${MAX_QUESTIONS_PER_REQUEST} вопросов.`);
   }
@@ -168,7 +184,8 @@ export async function requestAnswers(settings, questions) {
   const estimatedTokens = Math.min(4096, Math.max(Number(settings.maxTokens) || 512, 200 + list.length * 110));
   const callSettings = { ...settings, maxTokens: estimatedTokens };
 
-  const raw = await callWithRetry(callSettings, messages, timeoutMs);
+  const raw = await callWithRetry(callSettings, messages, timeoutMs, signal);
+  throwIfAborted(signal);
 
   const parsedList = parseAnswers(
     raw,
@@ -213,7 +230,8 @@ export async function requestAnswers(settings, questions) {
  * @returns {Promise<Array<{ok:boolean, answer?:string, explanation?:string, confidence?:number,
  *   code?:string, message?:string}>>}
  */
-export async function requestOpenAnswers(settings, tasks) {
+export async function requestOpenAnswers(settings, tasks, { signal } = {}) {
+  throwIfAborted(signal);
   if (!Array.isArray(tasks) || !tasks.length || tasks.length > MAX_QUESTIONS_PER_REQUEST) {
     throw new MiniAiError('too_many_questions', `За один запрос можно спросить не более ${MAX_QUESTIONS_PER_REQUEST} заданий.`);
   }
@@ -233,7 +251,8 @@ export async function requestOpenAnswers(settings, tasks) {
   );
   const callSettings = { ...settings, maxTokens: estimatedTokens };
 
-  const raw = await callWithRetry(callSettings, messages, timeoutMs);
+  const raw = await callWithRetry(callSettings, messages, timeoutMs, signal);
+  throwIfAborted(signal);
   let parsedList = parseOpenAnswers(raw, list.length);
 
   // Some models still answer in C++/Python from training bias. When the user
@@ -244,14 +263,18 @@ export async function requestOpenAnswers(settings, tasks) {
       const retryRaw = await callWithRetry(
         callSettings,
         withLanguageReminder(messages, language),
-        timeoutMs
+        timeoutMs,
+        signal
       );
+      throwIfAborted(signal);
       const retried = parseOpenAnswers(retryRaw, list.length);
       if (retried.some((parsed) => parsed?.answer)) parsedList = retried;
-    } catch {
+    } catch (error) {
+      if (isCancelled(error, signal)) throw cancelledError();
       // Keep the first answer: a failed correction must not lose a valid reply.
     }
   }
+  throwIfAborted(signal);
 
   return parsedList.map((parsed) => {
     if (!parsed) {
@@ -273,7 +296,8 @@ export async function requestOpenAnswers(settings, tasks) {
  * @param {string} text selected page text
  * @returns {Promise<{answer:string, explanation:string, confidence:number}>}
  */
-export async function requestSelectionAnswer(settings, text) {
+export async function requestSelectionAnswer(settings, text, { signal } = {}) {
+  throwIfAborted(signal);
   const trimmed = String(text || '').trim();
   if (!trimmed) throw new MiniAiError('no_selection', 'Не выделен текст.');
   const messages = buildSelectionMessages(settings, trimmed);
@@ -283,7 +307,8 @@ export async function requestSelectionAnswer(settings, text) {
   const estimatedTokens = Math.min(4096, Math.max(Number(settings.maxTokens) || 512, hasCoding ? 3000 : 900));
   const callSettings = { ...settings, maxTokens: estimatedTokens };
 
-  const raw = await callWithRetry(callSettings, messages, timeoutMs);
+  const raw = await callWithRetry(callSettings, messages, timeoutMs, signal);
+  throwIfAborted(signal);
   let parsed = parseSelectionAnswer(raw);
   const language = preferredCodeLanguage(settings);
   if (hasCoding && language && codeLanguageMismatch(parsed.answer, settings)) {
@@ -291,14 +316,18 @@ export async function requestSelectionAnswer(settings, text) {
       const retryRaw = await callWithRetry(
         callSettings,
         withLanguageReminder(messages, language),
-        timeoutMs
+        timeoutMs,
+        signal
       );
+      throwIfAborted(signal);
       const retried = parseSelectionAnswer(retryRaw);
       if (retried.answer) parsed = retried;
-    } catch {
+    } catch (error) {
+      if (isCancelled(error, signal)) throw cancelledError();
       // Keep the first answer: a failed correction must not lose a valid reply.
     }
   }
+  throwIfAborted(signal);
   return parsed;
 }
 
