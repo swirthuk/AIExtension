@@ -25,6 +25,9 @@
   const PANEL_ID = 'mini-ai-panel-host';
   const POLL_INTERVAL_MS = 400;
   const MAX_ANSWER_LENGTH = 12000;
+  const PANEL_MIN_WIDTH = 240;
+  const PANEL_MIN_HEIGHT = 120;
+  const PANEL_VIEWPORT_GAP = 16;
 
   /** Remove markdown code fences around a code answer (```java … ```). */
   function stripCodeFences(text) {
@@ -44,7 +47,8 @@
     groups: [],
     highlightedEls: [],
     lastError: '',
-    panel: null
+    panel: null,
+    panelSize: null
   };
 
   function normalize(value) {
@@ -73,6 +77,7 @@
         hash: group.hash,
         score: group.score,
         kind: group.kind,
+        multiple: Boolean(group.multiple),
         input: Boolean(group.input)
       }))
     };
@@ -83,6 +88,7 @@
       hash: group.hash,
       question: group.question,
       kind: group.kind,
+      multiple: Boolean(group.multiple),
       optionTexts: group.options.map((option) => option.text),
       optionEls: group.refs.optionEls.slice(),
       inputEl: group.refs.inputEl || null,
@@ -213,9 +219,11 @@
 
   const PANEL_STYLE = `
     :host { all: initial; }
+    .panel { position: relative; }
     .card {
       font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
       width: min(380px, calc(100vw - 32px));
+      max-width: calc(100vw - 32px);
       max-height: min(70vh, 560px);
       overflow: auto;
       background: rgba(255, 255, 255, 0.4);
@@ -235,7 +243,7 @@
     .card.wide { width: min(620px, calc(100vw - 32px)); }
     .head {
       display: flex; align-items: flex-start; gap: 8px;
-      padding: 10px 12px;
+      padding: 10px 12px 10px 28px;
       border-bottom: 1px solid rgba(15, 23, 42, 0.07);
       position: sticky; top: 0;
       background: rgba(255, 255, 255, 0.28);
@@ -244,6 +252,28 @@
       transition: background-color 0.2s ease;
     }
     .card:hover .head, .card:focus-within .head { background: rgba(255, 255, 255, 0.94); }
+    .resize {
+      all: unset;
+      position: absolute; left: 0; top: 0;
+      width: 18px; height: 18px;
+      cursor: nwse-resize;
+      touch-action: none;
+      z-index: 2;
+      border-top-left-radius: 12px;
+    }
+    .resize::before {
+      content: "";
+      position: absolute; left: 6px; top: 6px;
+      width: 7px; height: 7px;
+      border-left: 1.5px solid rgba(15, 23, 42, 0.35);
+      border-top: 1.5px solid rgba(15, 23, 42, 0.35);
+      border-top-left-radius: 2px;
+      opacity: 0.55;
+      transition: opacity 0.15s ease, border-color 0.15s ease;
+    }
+    .resize:hover::before, .resize:focus-visible::before, .resize.active::before {
+      opacity: 1; border-color: rgba(15, 23, 42, 0.65);
+    }
     .titles { flex: 1; min-width: 0; }
     .title { font-weight: 600; font-size: 13px; }
     .subtitle { margin-top: 2px; color: #5c6473; font-size: 12px; overflow-wrap: anywhere; }
@@ -290,6 +320,88 @@
     @media (prefers-reduced-motion: reduce) { .spinner { animation: none; } }
   `;
 
+  function panelBounds() {
+    const maxWidth = Math.max(120, window.innerWidth - PANEL_VIEWPORT_GAP * 2);
+    const maxHeight = Math.max(80, window.innerHeight - PANEL_VIEWPORT_GAP * 2);
+    return {
+      maxWidth,
+      maxHeight,
+      minWidth: Math.min(PANEL_MIN_WIDTH, maxWidth),
+      minHeight: Math.min(PANEL_MIN_HEIGHT, maxHeight)
+    };
+  }
+
+  function applyPanelSize(card) {
+    const size = state.panelSize;
+    if (!size) return;
+    const bounds = panelBounds();
+    const width = Math.min(Math.max(size.width, bounds.minWidth), bounds.maxWidth);
+    const height = Math.min(Math.max(size.height, bounds.minHeight), bounds.maxHeight);
+    card.style.width = `${width}px`;
+    card.style.height = `${height}px`;
+    card.style.maxHeight = 'calc(100vh - 32px)';
+  }
+
+  function resetPanelSize(card) {
+    state.panelSize = null;
+    card.style.width = '';
+    card.style.height = '';
+    card.style.maxHeight = '';
+  }
+
+  function startPanelResize(event, card, handle) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    event.stopPropagation();
+    const rect = card.getBoundingClientRect();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const startWidth = rect.width;
+    const startHeight = rect.height;
+    const bounds = panelBounds();
+    const previousSize = state.panelSize;
+    let moved = false;
+    card.style.width = `${startWidth}px`;
+    card.style.height = `${startHeight}px`;
+    card.style.maxHeight = 'calc(100vh - 32px)';
+    handle.classList.add('active');
+    const pointerId = event.pointerId;
+    try {
+      handle.setPointerCapture(pointerId);
+    } catch {
+      /* synthetic events have no active pointer to capture */
+    }
+    const onMove = (moveEvent) => {
+      moved = true;
+      const width = Math.min(
+        Math.max(startWidth + (startX - moveEvent.clientX), bounds.minWidth),
+        bounds.maxWidth
+      );
+      const height = Math.min(
+        Math.max(startHeight + (startY - moveEvent.clientY), bounds.minHeight),
+        bounds.maxHeight
+      );
+      card.style.width = `${width}px`;
+      card.style.height = `${height}px`;
+      state.panelSize = { width: Math.round(width), height: Math.round(height) };
+    };
+    const finish = () => {
+      handle.classList.remove('active');
+      handle.removeEventListener('pointermove', onMove);
+      handle.removeEventListener('pointerup', finish);
+      handle.removeEventListener('pointercancel', finish);
+      try {
+        handle.releasePointerCapture(pointerId);
+      } catch {
+        /* already released */
+      }
+      if (!moved && !previousSize) resetPanelSize(card);
+    };
+    handle.addEventListener('pointermove', onMove);
+    handle.addEventListener('pointerup', finish);
+    handle.addEventListener('pointercancel', finish);
+  }
+
   function hidePanel() {
     state.panel = null;
     document.getElementById(PANEL_ID)?.remove();
@@ -305,11 +417,25 @@
     const root = host.attachShadow({ mode: 'open' });
     const style = document.createElement('style');
     style.textContent = PANEL_STYLE;
+    const panel = document.createElement('div');
+    panel.className = 'panel';
     const card = document.createElement('div');
     card.className = 'card';
     card.setAttribute('role', 'dialog');
     card.setAttribute('aria-label', 'Mini AI');
-    root.append(style, card);
+    const handle = document.createElement('button');
+    handle.type = 'button';
+    handle.className = 'resize';
+    handle.title = 'Потяните, чтобы изменить размер окна';
+    handle.setAttribute('aria-label', 'Изменить размер окна');
+    handle.addEventListener('pointerdown', (event) => startPanelResize(event, card, handle));
+    handle.addEventListener('dblclick', (event) => {
+      event.preventDefault();
+      resetPanelSize(card);
+    });
+    panel.append(card, handle);
+    root.append(style, panel);
+    applyPanelSize(card);
     document.documentElement.appendChild(host);
     return host;
   }
@@ -605,10 +731,30 @@
     return target && target.isConnected ? { target, index: matches[0] } : { target: null, reason: 'not_found' };
   }
 
+  /** Normalize one applyResults payload into a list of index+text selections. */
+  function optionSelections(payload) {
+    if (Array.isArray(payload.options) && payload.options.length) {
+      return payload.options.map((option) => ({
+        optionIndex: option?.index,
+        optionText: option?.text
+      }));
+    }
+    if (Array.isArray(payload.optionIndexes) && payload.optionIndexes.length) {
+      const texts = Array.isArray(payload.optionTexts) ? payload.optionTexts : [];
+      return payload.optionIndexes.map((index, position) => ({
+        optionIndex: index,
+        optionText: texts[position]
+      }));
+    }
+    return [{ optionIndex: payload.optionIndex, optionText: payload.optionText }];
+  }
+
   /**
    * Apply answers for all groups at once. `items` is a list of
-   * {hash, optionIndex, optionText}; every entry is verified independently, so
-   * a stale or mismatched answer can never highlight the wrong option.
+   * {hash, optionIndex, optionText} or, for multiple-answer tasks,
+   * {hash, optionIndexes, optionTexts} / {hash, options:[{index,text}]}.
+   * Every entry is verified independently, so a stale or mismatched answer can
+   * never highlight the wrong option.
    */
   function applyResults(items = []) {
     const payloads = Array.isArray(items) ? items : [items];
@@ -633,13 +779,35 @@
         failed.push({ hash: payload.hash, reason: 'not_found' });
         continue;
       }
-      const resolved = resolveOption(group, payload);
-      if (!resolved.target) {
-        failed.push({ hash: payload.hash, reason: resolved.reason || 'not_found' });
+      const selections = optionSelections(payload);
+      const resolvedOptions = [];
+      let failureReason = null;
+      for (const selection of selections) {
+        const resolved = resolveOption(group, selection);
+        if (!resolved.target) {
+          failureReason = resolved.reason || 'not_found';
+          break;
+        }
+        resolvedOptions.push(resolved);
+      }
+      if (failureReason || !resolvedOptions.length) {
+        failed.push({ hash: payload.hash, reason: failureReason || 'not_found' });
         continue;
       }
-      if (!claimed.includes(resolved.target)) claimed.push(resolved.target);
-      applied.push({ hash: payload.hash, optionIndex: resolved.index, matchedText: optionTextOf(group.optionEls[resolved.index]) });
+
+      const indexes = [];
+      for (const resolved of resolvedOptions) {
+        if (!claimed.includes(resolved.target)) claimed.push(resolved.target);
+        if (!indexes.includes(resolved.index)) indexes.push(resolved.index);
+      }
+      indexes.sort((a, b) => a - b);
+      applied.push({
+        hash: payload.hash,
+        optionIndex: indexes[0],
+        optionIndexes: indexes,
+        matchedText: optionTextOf(group.optionEls[indexes[0]]),
+        matchedTexts: indexes.map((index) => optionTextOf(group.optionEls[index]))
+      });
     }
 
     clearHighlight();
@@ -693,6 +861,6 @@
     clear,
     getState,
     notify,
-    version: '2.9.0'
+    version: '2.10.0'
   };
 })();

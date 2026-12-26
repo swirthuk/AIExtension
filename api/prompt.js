@@ -18,16 +18,37 @@ export class MiniAiError extends Error {
 const MAX_PROMPT_OPTIONS = 10;
 const MAX_PROMPT_QUESTIONS = 15;
 
+const MULTI_ANSWER_RE = new RegExp(
+  [
+    '(?:выбер[а-яё]*|отмет[а-яё]*|укаж[а-яё]*|select|choose|pick|mark)[^.!?\\n]{0,60}?(?:все|несколько|нескольких|два|три|четыре|пять|all|multiple|several|two|three|more than one)(?![a-zа-яё])',
+    '(?:несколько|нескольких)\\s+(?:правильн|верн|подходящ|вариант|ответ)',
+    'множественн[а-яё]*\\s+(?:выбор|ответ)',
+    '(?:several|multiple|more than one)\\s+(?:correct|right|answers?|options?|choices?)',
+    '(?:выбер[а-яё]*|отмет[а-яё]*|укаж[а-яё]*)\\s+(?:правильн[а-яё]*|верн[а-яё]*|подходящ[а-яё]*)\\s+(?:ответы|варианты)(?![а-яё])',
+    'какие\\s+из\\s+перечисленных',
+    'which\\s+of\\s+the\\s+following'
+  ].join('|'),
+  'i'
+);
+
+/** True when the question wording asks to pick several/all correct options. */
+export function isMultipleAnswerQuestion(text) {
+  return MULTI_ANSWER_RE.test(String(text || '').replace(/\s+/g, ' ').trim());
+}
+
 const SYSTEM_PROMPT = [
   'Ты — эксперт по решению учебных тестовых заданий.',
-  'Тебе передают список вопросов, у каждого — свои варианты ответа. Для каждого вопроса выбери ровно один наиболее правильный вариант.',
+  'Тебе передают список вопросов, у каждого — свои варианты ответа. Для каждого вопроса выбери правильный вариант. Если у вопроса указано "multiple": true или в тексте требуется выбрать несколько/все правильные варианты, выбери ВСЕ правильные варианты.',
   'Ответ верни СТРОГО одним JSON-объектом без markdown и без текста вокруг:',
-  '{"answers":[{"n":1,"answer":"точный текст выбранного варианта","confidence":0.0,"explanation":"краткое объяснение в 1–2 предложения"}]}',
+  'Один ответ: {"answers":[{"n":1,"answer":"точный текст выбранного варианта","answerIndex":1,"confidence":0.0,"explanation":"краткое объяснение в 1–2 предложения"}]}',
+  'Несколько ответов: {"answers":[{"n":1,"answers":["точный текст варианта 1","точный текст варианта 2"],"answerIndexes":[1,3],"confidence":0.0,"explanation":"краткое объяснение в 1–2 предложения"}]}',
   'Правила:',
   '- В массиве "answers" должен быть ровно один элемент на каждый вопрос входа, "n" — номер вопроса. Вопросов может быть много (до 15) — не пропускай ни один.',
-  '- "answer" должен дословно совпадать с одним из вариантов этого вопроса, без номера, без кавычек и без префикса.',
-  '- Если правильных вариантов несколько, выбери наиболее полный и точный.',
-  '- Если вопрос неполный, непонятный или вариантов недостаточно, верни "answer": "" и "confidence": 0.',
+  '- Для вопроса с одним ответом используй "answer" и "answerIndex".',
+  '- Для вопроса с несколькими ответами (вход "multiple": true или просьба выбрать несколько/все) используй "answers" (массив текстов) и "answerIndexes" (массив номеров с 1); перечисли все правильные варианты, а не один.',
+  '- "answer"/"answers" должны дословно совпадать с вариантами этого вопроса, без номера, без кавычек и без префикса; "answerIndex"/"answerIndexes" — номера этих вариантов с 1.',
+  '- Если вопрос предполагает один ответ, а правильных вариантов несколько, выбери наиболее полный и точный.',
+  '- Если вопрос неполный, непонятный или вариантов недостаточно, верни "answer": "" (или пустой "answers") и "confidence": 0.',
   '- "confidence" — число от 0 до 1, отражающее твою уверенность.',
   '- Объяснение пиши на языке вопроса.',
   '- Никаких пояснений вне JSON.'
@@ -35,7 +56,7 @@ const SYSTEM_PROMPT = [
 
 const ASK_PROMPT = [
   'Проанализируй каждый вопрос и его варианты. Верни JSON вида',
-  '{"answers":[{"n":1,"answer":"...","confidence":0.0,"explanation":"..."}]} и ничего больше.'
+  '{"answers":[{"n":1,"answer":"...","confidence":0.0,"explanation":"..."}]} (для вопросов с несколькими ответами используй "answers" и "answerIndexes") и ничего больше.'
 ].join(' ');
 
 export const MAX_OPEN_ANSWER_LENGTH = 12000;
@@ -177,17 +198,22 @@ function buildSelectionSystemPrompt(settings, coding) {
 
 /** Build the chat messages for one or more quiz questions. */
 export function buildMessages(settings, questions) {
-  const list = (Array.isArray(questions) ? questions : [questions]).slice(0, MAX_PROMPT_QUESTIONS).map((item, index) => ({
-    n: index + 1,
-    question: String(item?.question || '').slice(0, 1600),
-    options: (Array.isArray(item?.options) ? item.options : [])
-      .slice(0, MAX_PROMPT_OPTIONS)
-      .map((text, optionIndex) => ({ n: optionIndex + 1, text: String(text || '').slice(0, 400) }))
-  }));
+  const list = (Array.isArray(questions) ? questions : [questions]).slice(0, MAX_PROMPT_QUESTIONS).map((item, index) => {
+    const question = String(item?.question || '').slice(0, 1600);
+    const entry = {
+      n: index + 1,
+      question,
+      options: (Array.isArray(item?.options) ? item.options : [])
+        .slice(0, MAX_PROMPT_OPTIONS)
+        .map((text, optionIndex) => ({ n: optionIndex + 1, text: String(text || '').slice(0, 400) }))
+    };
+    if (Boolean(item?.multiple) || isMultipleAnswerQuestion(question)) entry.multiple = true;
+    return entry;
+  });
 
   const userPayload = {
     questions: list,
-    task: 'Для каждого вопроса выбери один верный вариант и верни JSON.'
+    task: 'Для каждого вопроса выбери правильный вариант (для вопросов с "multiple": true — все правильные варианты) и верни JSON.'
   };
 
   const extra = String(settings?.extraInstruction || '').trim();
@@ -304,23 +330,78 @@ function clampConfidence(value) {
   return Math.max(0, Math.min(1, num));
 }
 
+function asList(value) {
+  if (value == null) return [];
+  return Array.isArray(value) ? value : [value];
+}
+
+function normalizeStringList(value) {
+  const out = [];
+  for (const entry of asList(value)) {
+    if (typeof entry !== 'string') continue;
+    const text = entry.trim();
+    if (text && !out.includes(text)) out.push(text);
+  }
+  return out;
+}
+
+function normalizeIndexList(value) {
+  const out = [];
+  for (const entry of asList(value)) {
+    if (entry === null || entry === undefined || String(entry).trim() === '') continue;
+    const parsed = Number.parseInt(String(entry), 10);
+    if (Number.isInteger(parsed) && parsed >= 1 && !out.includes(parsed)) out.push(parsed);
+  }
+  return out;
+}
+
 function normalizeItem(item) {
   const answer = typeof item.answer === 'string' ? item.answer.trim() : '';
+  const fromAnswerArray = Array.isArray(item.answer) ? item.answer : [];
+  const fromAnswers = Array.isArray(item.answers) ? item.answers : item.answers != null ? [item.answers] : [];
+  const answers = normalizeStringList([
+    ...fromAnswers,
+    ...fromAnswerArray,
+    ...asList(item.correctAnswers),
+    ...(answer ? [answer] : [])
+  ]);
   const confidence = clampConfidence(item.confidence);
   const explanation = typeof item.explanation === 'string' ? item.explanation.trim().slice(0, 800) : '';
 
-  let answerNumber = null;
-  const rawIndex = item.answerIndex ?? item.index ?? item.option;
-  if (rawIndex !== undefined && rawIndex !== null && String(rawIndex).trim() !== '') {
-    const parsed = Number.parseInt(String(rawIndex), 10);
-    if (Number.isInteger(parsed) && parsed >= 1) answerNumber = parsed;
-  }
+  const pluralIndexes = item.answerIndexes !== undefined
+    ? item.answerIndexes
+    : item.optionIndexes !== undefined
+      ? item.optionIndexes
+      : item.indexes;
+  const singularIndex = item.answerIndex !== undefined
+    ? item.answerIndex
+    : item.optionIndex !== undefined
+      ? item.optionIndex
+      : item.index !== undefined
+        ? item.index
+        : item.option;
+  const rawIndexes = normalizeIndexList(pluralIndexes).length
+    ? pluralIndexes
+    : singularIndex;
+  const answerNumbers = normalizeIndexList(rawIndexes);
+  const hasPluralShape =
+    item.answers != null ||
+    Array.isArray(item.answer) ||
+    item.answerIndexes != null ||
+    item.optionIndexes != null ||
+    Array.isArray(item.indexes);
+  const multipleShape =
+    hasPluralShape ||
+    answers.length > 1 ||
+    answerNumbers.length > 1;
 
   return {
     answer,
-    confidence: confidence ?? (answer ? 0.5 : 0),
+    answers,
+    confidence: confidence ?? (answer || answers.length ? 0.5 : 0),
     explanation,
-    answerNumber
+    answerNumbers,
+    multipleShape
   };
 }
 
@@ -385,7 +466,8 @@ export function parseVisionAnswers(raw, maxItems = 8) {
  * @param {string} raw assistant message
  * @param {number} expectedCount number of questions sent
  * @param {number[]|null} optionCounts option count per question, enables index validation
- * @returns {Array<{answer:string, confidence:number, explanation:string, answerIndex:number|null}|null>}
+ * @returns {Array<{answer:string, confidence:number, explanation:string, answerIndex:number|null,
+ *   answers?:string[], answerIndexes?:number[]}|null>}
  */
 export function parseAnswers(raw, expectedCount = 1, optionCounts = null) {
   if (typeof raw !== 'string' || !raw.trim()) {
@@ -418,13 +500,25 @@ export function parseAnswers(raw, expectedCount = 1, optionCounts = null) {
       result.push(null);
       continue;
     }
-    let answerIndex = null;
-    if (item.answerNumber !== null) {
-      const optionCount = Array.isArray(optionCounts) ? optionCounts[number - 1] : null;
-      const zeroBased = item.answerNumber - 1;
-      if (!optionCount || (zeroBased >= 0 && zeroBased < optionCount)) answerIndex = zeroBased;
+    const optionCount = Array.isArray(optionCounts) ? optionCounts[number - 1] : null;
+    const answerIndexes = [];
+    for (const answerNumber of item.answerNumbers) {
+      const zeroBased = answerNumber - 1;
+      if (!optionCount || (zeroBased >= 0 && zeroBased < optionCount)) {
+        if (!answerIndexes.includes(zeroBased)) answerIndexes.push(zeroBased);
+      }
     }
-    result.push({ answer: item.answer, confidence: item.confidence, explanation: item.explanation, answerIndex });
+    const entry = {
+      answer: item.answer,
+      confidence: item.confidence,
+      explanation: item.explanation,
+      answerIndex: answerIndexes.length ? answerIndexes[0] : null
+    };
+    if (item.multipleShape) {
+      entry.answers = item.answers;
+      entry.answerIndexes = answerIndexes;
+    }
+    result.push(entry);
   }
   return result;
 }

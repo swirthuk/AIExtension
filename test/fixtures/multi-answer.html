@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <title>Multiple answers (checkbox)</title>
+  <style>
+    body { font: 16px/1.55 system-ui, sans-serif; margin: 40px; max-width: 820px; }
+    fieldset { border: 1px solid #ddd; border-radius: 10px; padding: 16px; }
+    label { display: block; margin: 5px 0; }
+  </style>
+</head>
+<body>
+  <main>
+    <h1>Города России</h1>
+    <fieldset>
+      <legend>Какие из перечисленных городов находятся в России?</legend>
+      <label data-correct="1"><input type="checkbox" name="city-moscow" value="moscow" /> Москва</label>
+      <label><input type="checkbox" name="city-paris" value="paris" /> Париж</label>
+      <label data-correct="1"><input type="checkbox" name="city-kazan" value="kazan" /> Казань</label>
+      <label><input type="checkbox" name="city-berlin" value="berlin" /> Берлин</label>
+    </fieldset>
+  </main>
+</body>
+</html>

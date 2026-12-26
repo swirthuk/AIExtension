@@ -15,7 +15,8 @@ import {
   parseAnswer,
   parseAnswers,
   parseOpenAnswers,
-  parseSelectionAnswer
+  parseSelectionAnswer,
+  isMultipleAnswerQuestion
 } from '../api/prompt.js';
 import { normalizeText, resolveAnswer } from '../api/match.js';
 import { GOOGLE_AI_MAX_QUERY_LENGTH, googleAiUrl } from '../lib/google-ai.js';
@@ -141,6 +142,107 @@ test('parseAnswers maps a batch by question number and fills gaps', () => {
   const partial = parseAnswers('{"answers":[{"n":1,"answer":"A"}]}', 2);
   assert.equal(partial[0].answer, 'A');
   assert.equal(partial[1], null);
+});
+
+test('isMultipleAnswerQuestion recognizes multi-select wording', () => {
+  assert.equal(isMultipleAnswerQuestion('Выберите все правильные ответы'), true);
+  assert.equal(isMultipleAnswerQuestion('Отметьте несколько верных утверждений'), true);
+  assert.equal(isMultipleAnswerQuestion('Какие из перечисленных городов находятся в России?'), true);
+  assert.equal(isMultipleAnswerQuestion('Select all that apply'), true);
+  assert.equal(isMultipleAnswerQuestion('Выберите один правильный ответ'), false);
+  assert.equal(isMultipleAnswerQuestion('Столица Франции?'), false);
+});
+
+test('buildMessages marks multiple-answer questions and keeps single ones', () => {
+  const messages = buildMessages({}, [
+    { question: 'Выберите все верные утверждения', options: ['A', 'B', 'C'] },
+    { question: 'Столица Франции?', options: ['Париж', 'Лондон'], multiple: true },
+    { question: '2 + 2?', options: ['3', '4'] }
+  ]);
+  const payload = JSON.parse(messages[1].content.slice(messages[1].content.lastIndexOf('\n\n') + 2));
+  assert.equal(payload.questions[0].multiple, true);
+  assert.equal(payload.questions[1].multiple, true);
+  assert.equal('multiple' in payload.questions[2], false);
+  assert.match(messages[0].content, /answerIndexes/);
+});
+
+test('parseAnswers reads several answer texts and 1-based indexes', () => {
+  const raw = JSON.stringify({
+    answers: [{
+      n: 1,
+      answers: ['Москва', 'Казань'],
+      answerIndexes: [1, 3],
+      confidence: 0.9,
+      explanation: 'оба города в России'
+    }]
+  });
+  const parsed = parseAnswers(raw, 1, [4]);
+  assert.equal(parsed[0].answer, '');
+  assert.deepEqual(parsed[0].answers, ['Москва', 'Казань']);
+  assert.deepEqual(parsed[0].answerIndexes, [0, 2]);
+  assert.equal(parsed[0].answerIndex, 0);
+  assert.equal(parsed[0].confidence, 0.9);
+});
+
+test('requestAnswers matches multiple answers and accepts index-only replies', async () => {
+  const originalFetch = globalThis.fetch;
+  let call = 0;
+  const replies = [
+    { answers: [{ n: 1, answers: ['Москва', 'Казань'], confidence: 0.9, explanation: 'оба' }] },
+    { answers: [{ n: 1, answerIndexes: [1, 3], confidence: 0.8, explanation: 'индексы' }] }
+  ];
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ choices: [{ message: { content: JSON.stringify(replies[call++]) } }] }),
+    { status: 200, headers: { 'content-type': 'application/json' } }
+  );
+  try {
+    const settings = { provider: 'deepseek', apiKey: 'test-key', model: 'deepseek-flash' };
+    const question = {
+      question: 'Какие из перечисленных городов находятся в России?',
+      options: ['Москва', 'Париж', 'Казань'],
+      multiple: true
+    };
+    const byText = await requestAnswers(settings, [question]);
+    assert.equal(byText[0].ok, true, JSON.stringify(byText[0]));
+    assert.deepEqual(byText[0].optionIndexes, [0, 2]);
+    assert.equal(byText[0].optionIndex, 0);
+
+    const byIndex = await requestAnswers(settings, [question]);
+    assert.equal(byIndex[0].ok, true, JSON.stringify(byIndex[0]));
+    assert.deepEqual(byIndex[0].optionIndexes, [0, 2]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('requestAnswers refuses a multi-answer reply with an unmatched or contradictory option', async () => {
+  const originalFetch = globalThis.fetch;
+  const bodies = [
+    JSON.stringify({ answers: [{ n: 1, answers: ['Москва', 'Неизвестный город'], confidence: 0.9 }] }),
+    JSON.stringify({ answers: [{ n: 1, answers: ['Москва', 'Казань'], answerIndexes: [1, 2], confidence: 0.9 }] })
+  ];
+  let call = 0;
+  globalThis.fetch = async () => new Response(
+    JSON.stringify({ choices: [{ message: { content: bodies[call++] } }] }),
+    { status: 200, headers: { 'content-type': 'application/json' } }
+  );
+  try {
+    const settings = { provider: 'deepseek', apiKey: 'test-key', model: 'deepseek-flash' };
+    const question = {
+      question: 'Какие из перечисленных городов находятся в России?',
+      options: ['Москва', 'Париж', 'Казань'],
+      multiple: true
+    };
+    const unmatched = await requestAnswers(settings, [question]);
+    assert.equal(unmatched[0].ok, false);
+    assert.equal(unmatched[0].code, 'answer_not_matched');
+
+    const contradictory = await requestAnswers(settings, [question]);
+    assert.equal(contradictory[0].ok, false);
+    assert.equal(contradictory[0].code, 'ambiguous_answer');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('buildOpenMessages sends tasks without options and asks for JSON', () => {

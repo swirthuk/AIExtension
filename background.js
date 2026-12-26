@@ -232,6 +232,22 @@ async function writeCache(hash, entry) {
   }
 }
 
+/** Valid zero-based option indexes of a single- or multiple-answer result. */
+function optionIndexesOf(answer, optionCount) {
+  const raw =
+    Array.isArray(answer?.optionIndexes) && answer.optionIndexes.length
+      ? answer.optionIndexes
+      : Number.isInteger(answer?.optionIndex)
+        ? [answer.optionIndex]
+        : [];
+  const out = [];
+  for (const index of raw) {
+    if (!Number.isInteger(index) || index < 0 || index >= optionCount || out.includes(index)) continue;
+    out.push(index);
+  }
+  return out.sort((a, b) => a - b);
+}
+
 // ---------------------------------------------------------------------------
 // Vision fallback for rasterised (uncopyable) text
 // ---------------------------------------------------------------------------
@@ -484,7 +500,11 @@ async function runForTab(tab, { force = false } = {}) {
         chunks.map((chunk) =>
           requestAnswers(
             settings,
-            chunk.map((entry) => ({ question: entry.group.question, options: entry.optionTexts })),
+            chunk.map((entry) => ({
+              question: entry.group.question,
+              options: entry.optionTexts,
+              multiple: Boolean(entry.group.multiple)
+            })),
             { signal }
           )
         )
@@ -505,9 +525,11 @@ async function runForTab(tab, { force = false } = {}) {
             failures.push({ hash: entry.group.hash, code: response?.code || 'error', message: response?.message });
             return;
           }
+          const optionIndexes = optionIndexesOf(response, entry.optionTexts.length);
           const answer = {
             options: entry.optionTexts,
-            optionIndex: response.optionIndex,
+            optionIndex: optionIndexes[0] ?? response.optionIndex,
+            optionIndexes,
             confidence: response.confidence,
             explanation: response.explanation,
             matchMethod: response.matchMethod,
@@ -591,7 +613,8 @@ async function runForTab(tab, { force = false } = {}) {
     const skipped = [];
     for (const entry of answers) {
       const { group, optionTexts, answer } = entry;
-      if (!Number.isInteger(answer.optionIndex) || answer.optionIndex < 0 || answer.optionIndex >= optionTexts.length) {
+      const optionIndexes = optionIndexesOf(answer, optionTexts.length);
+      if (!optionIndexes.length) {
         failures.push({ hash: group.hash, code: 'answer_not_matched' });
         continue;
       }
@@ -601,8 +624,8 @@ async function runForTab(tab, { force = false } = {}) {
       }
       highlights.push({
         hash: group.hash,
-        optionIndex: answer.optionIndex,
-        optionText: optionTexts[answer.optionIndex],
+        optionIndexes,
+        optionIndexTexts: optionIndexes.map((index) => optionTexts[index]),
         confidence: answer.confidence,
         explanation: answer.explanation,
         cached: entry.cached
@@ -615,7 +638,14 @@ async function runForTab(tab, { force = false } = {}) {
       applied = await applyHighlights(
         tabId,
         frameId,
-        highlights.map(({ hash, optionIndex, optionText }) => ({ hash, optionIndex, optionText }))
+        highlights.map(({ hash, optionIndexes, optionIndexTexts }) => ({
+          hash,
+          optionIndex: optionIndexes[0],
+          optionIndexes,
+          optionText: optionIndexTexts[0],
+          optionTexts: optionIndexTexts,
+          options: optionIndexes.map((index, position) => ({ index, text: optionIndexTexts[position] }))
+        }))
       );
       throwIfAborted(signal);
     }

@@ -108,44 +108,151 @@ function needsLanguageRetry(parsed, task, settings) {
   );
 }
 
+function validIndexes(list, optionCount) {
+  const out = [];
+  for (const entry of Array.isArray(list) ? list : []) {
+    if (!Number.isInteger(entry) || entry < 0 || entry >= optionCount || out.includes(entry)) continue;
+    out.push(entry);
+  }
+  return out;
+}
+
 /**
  * Resolve the model's answer against the option texts of one question.
- * Ambiguity is never resolved by guessing.
+ * A question may carry one answer or, for multiple-answer tasks, a list of
+ * answers/indexes. Ambiguity is never resolved by guessing.
  */
 function matchAnswer(parsed, optionTexts) {
+  const count = optionTexts.length;
   const byIndex =
-    Number.isInteger(parsed.answerIndex) && parsed.answerIndex >= 0 && parsed.answerIndex < optionTexts.length
+    Number.isInteger(parsed.answerIndex) && parsed.answerIndex >= 0 && parsed.answerIndex < count
       ? parsed.answerIndex
       : null;
+  const isMultiple =
+    parsed.answers !== undefined ||
+    parsed.answerIndexes !== undefined ||
+    (Array.isArray(parsed.answer) && parsed.answer.length > 1);
+  const textList = Array.isArray(parsed.answers)
+    ? parsed.answers
+    : Array.isArray(parsed.answer)
+      ? parsed.answer
+      : parsed.answer
+        ? [parsed.answer]
+        : [];
 
-  if (parsed.answer) {
-    const match = resolveAnswer(parsed.answer, optionTexts);
+  if (!isMultiple) {
+    if (parsed.answer) {
+      const match = resolveAnswer(parsed.answer, optionTexts);
+      if (match.ambiguous) {
+        throw new MiniAiError('ambiguous_answer', 'Ответ ИИ нельзя однозначно сопоставить с вариантами на странице.', {
+          candidates: match.candidates,
+          answer: parsed.answer
+        });
+      }
+      if (Number.isInteger(match.index)) {
+        // Prefer the model's explicit index only when the text agrees with it.
+        if (byIndex !== null && byIndex !== match.index) {
+          throw new MiniAiError('ambiguous_answer', 'Ответ ИИ противоречит выбранному варианту на странице.', {
+            answer: parsed.answer,
+            answerIndex: byIndex,
+            textIndex: match.index
+          });
+        }
+        return { ...parsed, optionIndex: match.index, optionIndexes: [match.index], matchMethod: match.method };
+      }
+      if (byIndex !== null) {
+        return { ...parsed, optionIndex: byIndex, optionIndexes: [byIndex], matchMethod: 'index' };
+      }
+      throw new MiniAiError('answer_not_matched', 'Модель выбрала вариант, которого нет на странице.', {
+        answer: parsed.answer,
+        options: optionTexts
+      });
+    }
+
+    if (byIndex !== null) {
+      return { ...parsed, optionIndex: byIndex, optionIndexes: [byIndex], matchMethod: 'index' };
+    }
+    throw new MiniAiError('no_answer', 'Модель не смогла выбрать вариант ответа.', { explanation: parsed.explanation });
+  }
+
+  const rawExplicit = Array.isArray(parsed.answerIndexes)
+    ? parsed.answerIndexes.map((entry) =>
+        Number.isInteger(entry) && entry >= 0 && entry < count ? entry : null
+      )
+    : [];
+  const explicitIndexes = validIndexes(rawExplicit.filter((entry) => entry !== null), count);
+  const matchedIndexes = [];
+  const methods = [];
+
+  textList.forEach((rawText, position) => {
+    const text = String(rawText || '').trim();
+    if (!text) {
+      const fallback = rawExplicit[position];
+      if (fallback !== null && fallback !== undefined) {
+        if (!matchedIndexes.includes(fallback)) matchedIndexes.push(fallback);
+        methods.push('index');
+      }
+      return;
+    }
+    const match = resolveAnswer(text, optionTexts);
     if (match.ambiguous) {
       throw new MiniAiError('ambiguous_answer', 'Ответ ИИ нельзя однозначно сопоставить с вариантами на странице.', {
         candidates: match.candidates,
-        answer: parsed.answer
+        answer: text
       });
     }
+    const fallback = rawExplicit[position];
     if (Number.isInteger(match.index)) {
-      // Prefer the model's explicit index only when the text agrees with it.
-      if (byIndex !== null && byIndex !== match.index) {
+      if (fallback !== null && fallback !== undefined && fallback !== match.index) {
         throw new MiniAiError('ambiguous_answer', 'Ответ ИИ противоречит выбранному варианту на странице.', {
-          answer: parsed.answer,
-          answerIndex: byIndex,
+          answer: text,
+          answerIndex: fallback,
           textIndex: match.index
         });
       }
-      return { ...parsed, optionIndex: match.index, matchMethod: match.method };
+      if (!matchedIndexes.includes(match.index)) matchedIndexes.push(match.index);
+      methods.push(match.method);
+      return;
     }
-    if (byIndex !== null) return { ...parsed, optionIndex: byIndex, matchMethod: 'index' };
+    if (fallback !== null && fallback !== undefined) {
+      if (!matchedIndexes.includes(fallback)) matchedIndexes.push(fallback);
+      methods.push('index');
+      return;
+    }
     throw new MiniAiError('answer_not_matched', 'Модель выбрала вариант, которого нет на странице.', {
-      answer: parsed.answer,
+      answer: text,
       options: optionTexts
     });
+  });
+
+  if (!textList.length && explicitIndexes.length) {
+    explicitIndexes.forEach((index) => matchedIndexes.push(index));
+    methods.push('index');
+  }
+  if (!matchedIndexes.length) {
+    throw new MiniAiError('no_answer', 'Модель не смогла выбрать варианты ответа.', { explanation: parsed.explanation });
   }
 
-  if (byIndex !== null) return { ...parsed, optionIndex: byIndex, matchMethod: 'index' };
-  throw new MiniAiError('no_answer', 'Модель не смогла выбрать вариант ответа.', { explanation: parsed.explanation });
+  // When both texts and indexes are present they must describe the same set.
+  if (textList.length && explicitIndexes.length) {
+    const matchedSet = [...matchedIndexes].sort((a, b) => a - b).join(',');
+    const explicitSet = [...explicitIndexes].sort((a, b) => a - b).join(',');
+    if (matchedSet !== explicitSet) {
+      throw new MiniAiError('ambiguous_answer', 'Ответ ИИ противоречит выбранным вариантам на странице.', {
+        answerIndexes: explicitIndexes,
+        textIndexes: matchedIndexes
+      });
+    }
+  }
+
+  matchedIndexes.sort((a, b) => a - b);
+  const method = methods.every((entry) => entry === methods[0]) ? methods[0] : 'mixed';
+  return {
+    ...parsed,
+    optionIndex: matchedIndexes[0],
+    optionIndexes: matchedIndexes,
+    matchMethod: method
+  };
 }
 
 function assertQuestions(questions) {
@@ -163,9 +270,9 @@ function assertQuestions(questions) {
  * Ask the model about one or several questions in a single request.
  *
  * @param {object} settings
- * @param {Array<{question:string, options:string[]}>} questions 1..8 questions
+ * @param {Array<{question:string, options:string[], multiple?:boolean}>} questions 1..8 questions
  * @returns {Promise<Array<{ok:boolean, answer?:string, confidence?:number, explanation?:string,
- *   optionIndex?:number, matchMethod?:string, code?:string, message?:string}>>}
+ *   optionIndex?:number, optionIndexes?:number[], matchMethod?:string, code?:string, message?:string}>>}
  *   One entry per input question, in the same order.
  */
 export async function requestAnswers(settings, questions, { signal } = {}) {
@@ -194,7 +301,13 @@ export async function requestAnswers(settings, questions, { signal } = {}) {
   );
 
   return parsedList.map((parsed, index) => {
-    if (!parsed || (!parsed.answer && !Number.isInteger(parsed.answerIndex))) {
+    const hasText =
+      Boolean(parsed?.answer) ||
+      (Array.isArray(parsed?.answers) && parsed.answers.length > 0);
+    const hasIndex =
+      Number.isInteger(parsed?.answerIndex) ||
+      (Array.isArray(parsed?.answerIndexes) && parsed.answerIndexes.length > 0);
+    if (!parsed || (!hasText && !hasIndex)) {
       return {
         ok: false,
         code: 'no_answer',
@@ -205,10 +318,13 @@ export async function requestAnswers(settings, questions, { signal } = {}) {
       const matched = matchAnswer(parsed, list[index].options.map((option) => String(option)));
       return {
         ok: true,
-        answer: matched.answer,
+        answer: Array.isArray(matched.answers) && matched.answers.length
+          ? matched.answers.join('; ')
+          : matched.answer,
         confidence: matched.confidence,
         explanation: matched.explanation,
         optionIndex: matched.optionIndex,
+        optionIndexes: matched.optionIndexes,
         matchMethod: matched.matchMethod
       };
     } catch (error) {

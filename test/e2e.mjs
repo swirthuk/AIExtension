@@ -298,11 +298,22 @@ async function installStub() {
 
         const answers = (payload.questions || []).map((question) => {
           let answer = self.__stub.answer;
+          const extra = {};
           if (self.__stub.answers) {
             const key = Object.keys(self.__stub.answers).find((token) => question.question.includes(token));
-            if (key) answer = self.__stub.answers[key];
+            if (key) {
+              const value = self.__stub.answers[key];
+              if (Array.isArray(value)) {
+                answer = '';
+                extra.answers = value;
+              } else if (value && typeof value === 'object') {
+                Object.assign(extra, value);
+              } else {
+                answer = value;
+              }
+            }
           }
-          return { n: question.n, answer, confidence: self.__stub.confidence, explanation: 'проверка' };
+          return { n: question.n, answer, ...extra, confidence: self.__stub.confidence, explanation: 'проверка' };
         });
         return reply(JSON.stringify({ answers }));
       };
@@ -489,6 +500,52 @@ async function main() {
   for (const scenario of STRUCTURES) {
     await check(`structure: ${scenario.label}`, () => runStructureScenario(scenario));
   }
+
+  await check('multiple-answer checkbox question -> every correct option is highlighted', async () => {
+    const page = await openPage(`${baseUrl}/multi-answer.html`);
+    try {
+      await setStub({
+        confidence: 0.92,
+        answers: { 'Какие из перечисленных': ['Москва', 'Казань'] }
+      });
+      const before = await pageSnapshot(page);
+      const result = await runAnalysis(page.tabId, { force: true });
+      const after = await pageSnapshot(page);
+
+      assert.equal(result.status, 'highlighted', JSON.stringify(result));
+      assert.equal(result.highlighted, 1, JSON.stringify(result));
+      assert.equal(after.highlightCount, 2, `expected two highlights, got ${after.highlightCount}`);
+      assert.equal(after.highlighted.filter((entry) => entry.correct).length, 2, 'a wrong option was highlighted');
+      assert.deepEqual(
+        after.highlighted.map((entry) => entry.text).sort(),
+        ['Казань', 'Москва']
+      );
+      for (const entry of after.highlighted) {
+        assert.match(entry.background, /rgba?\(99, 102, 241/, 'highlight background missing');
+        assert.notEqual(entry.shadow, 'none', 'highlight border missing');
+      }
+      assert.equal(after.bodyText, before.bodyText, 'page text changed by the extension');
+      assert.equal(after.scrollHeight, before.scrollHeight, 'page layout shifted');
+      assert.equal(after.notice, false, 'unexpected error notice on success');
+      assert.equal(await swEval('self.__stub.calls'), 1);
+
+      const payloadInfo = await swEval(`(() => {
+        const content = self.__stub.lastBody.messages[1].content;
+        return JSON.parse(content.slice(content.lastIndexOf('\\n\\n') + 2));
+      })()`);
+      assert.equal(payloadInfo.questions[0].multiple, true, 'request did not mark the question as multiple-answer');
+
+      const cached = await runAnalysis(page.tabId, { force: true });
+      const cachedAfter = await pageSnapshot(page);
+      assert.equal(cached.status, 'highlighted', JSON.stringify(cached));
+      assert.equal(cached.cached, true, 'multi-answer result was not served from cache');
+      assert.equal(cachedAfter.highlightCount, 2, 'cached multi-answer did not highlight both options');
+      assert.equal(cachedAfter.highlighted.filter((entry) => entry.correct).length, 2);
+      assert.equal(await swEval('self.__stub.calls'), 1, 'cached multi-answer triggered a new request');
+    } finally {
+      await closePage(page);
+    }
+  });
 
   await check('multiple visible questions -> every answer is highlighted in one request', async () => {
     const page = await openPage(`${baseUrl}/multi-visible.html`);
@@ -907,6 +964,52 @@ async function main() {
       assert.match(snapshot.panelText, /Столица Австралии/);
       assert.match(snapshot.panelText, /Ответ на выделенный текст/);
       assert.equal(snapshot.highlightCount, 0);
+    } finally {
+      await closePage(page);
+    }
+  });
+
+  await check('answer panel can be resized and reset', async () => {
+    const page = await openPage(`${baseUrl}/plain.html`);
+    try {
+      await setStub({ answer: 'Канберра', selectionExplanation: 'Столица Австралии', confidence: 0.95 });
+      const result = await swEval(`self.__miniAiRunSelection(${page.tabId}, 'Столица Австралии?')`);
+      assert.equal(result.status, 'answered', JSON.stringify(result));
+
+      const resized = await evaluate(
+        page.sessionId,
+        `(() => {
+          const host = document.getElementById('mini-ai-panel-host');
+          const root = host && host.shadowRoot;
+          const card = root && root.querySelector('.card');
+          const handle = root && root.querySelector('.resize');
+          if (!card || !handle) return { ok: false };
+          const rect = handle.getBoundingClientRect();
+          const x = rect.left + rect.width / 2;
+          const y = rect.top + rect.height / 2;
+          const before = card.getBoundingClientRect();
+          const fire = (type, dx = 0, dy = 0) =>
+            handle.dispatchEvent(new PointerEvent(type, {
+              bubbles: true, pointerId: 1, button: 0, clientX: x + dx, clientY: y + dy
+            }));
+          fire('pointerdown');
+          fire('pointermove', -90, -50);
+          fire('pointerup', -90, -50);
+          const after = card.getBoundingClientRect();
+          handle.dispatchEvent(new MouseEvent('dblclick', { bubbles: true }));
+          const reset = card.getBoundingClientRect();
+          return {
+            ok: true,
+            beforeWidth: before.width, beforeHeight: before.height,
+            afterWidth: after.width, afterHeight: after.height,
+            resetWidth: reset.width
+          };
+        })()`
+      );
+      assert.equal(resized.ok, true, 'resize handle is missing');
+      assert.ok(resized.afterWidth >= resized.beforeWidth + 88, JSON.stringify(resized));
+      assert.ok(resized.afterHeight >= resized.beforeHeight + 48, JSON.stringify(resized));
+      assert.ok(resized.resetWidth < resized.afterWidth - 50, JSON.stringify(resized));
     } finally {
       await closePage(page);
     }
@@ -1380,7 +1483,7 @@ async function main() {
       assert.equal(info.openTasks, true);
       assert.equal(info.contextMenu, true);
       assert.equal(info.codeLanguage, 'java');
-      assert.match(info.version, /^v2\.9\./);
+      assert.match(info.version, /^v2\.10\./);
       assert.deepEqual(page.consoleErrors, []);
     } finally {
       await closePage(page);
