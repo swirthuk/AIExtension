@@ -1034,6 +1034,7 @@ async function main() {
     assert.ok(ids.includes('mini-ai-selection'), `selection menu missing: ${JSON.stringify(ids)}`);
     assert.ok(ids.includes('mini-ai-google-ai'), `Google AI menu missing: ${JSON.stringify(ids)}`);
     assert.ok(ids.includes('mini-ai-page'), `page menu missing: ${JSON.stringify(ids)}`);
+    assert.ok(!ids.includes('mini-ai-settings'), `action menu item must not exist: ${JSON.stringify(ids)}`);
 
     const url = await swEval(`self.__miniAiGoogleAiUrl('Напиши сортировку пузырьком')`);
     assert.match(url, /^https:\/\/www\.google\.com\/search\?q=/);

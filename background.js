@@ -34,7 +34,6 @@ const DEFAULT_TITLE = 'Mini AI — клик: анализ, двойной кли
 const MENU_SELECTION = 'mini-ai-selection';
 const MENU_GOOGLE_AI = 'mini-ai-google-ai';
 const MENU_PAGE = 'mini-ai-page';
-const MENU_SETTINGS = 'mini-ai-settings';
 
 const jobs = new Map();
 const selectionJobs = new Map();
@@ -837,8 +836,7 @@ async function syncContextMenus() {
   const items = [
     { id: MENU_SELECTION, title: 'Mini AI: найти ответ', contexts: ['selection'] },
     { id: MENU_GOOGLE_AI, title: 'Mini AI: спросить в Google AI', contexts: ['selection'] },
-    { id: MENU_PAGE, title: 'Mini AI: разобрать задания на странице', contexts: ['page', 'frame'] },
-    { id: MENU_SETTINGS, title: 'Настройки Mini AI', contexts: ['action'] }
+    { id: MENU_PAGE, title: 'Mini AI: разобрать задания на странице', contexts: ['page', 'frame'] }
   ];
   for (const item of items) {
     try {
@@ -912,8 +910,6 @@ chrome.contextMenus?.onClicked.addListener((info, tab) => {
     if (url) void chrome.tabs.create({ url });
   } else if (info.menuItemId === MENU_PAGE) {
     void runForTab(tab, { force: true });
-  } else if (info.menuItemId === MENU_SETTINGS) {
-    void chrome.runtime.openOptionsPage();
   }
 });
 
